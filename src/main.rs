@@ -117,28 +117,35 @@ impl Command {
     }
 }
 
-/// A stdout redirection target (`>` / `1>`): write output to this file,
-/// truncating it first.
+/// A redirection target: write the given file descriptor (1 = stdout,
+/// 2 = stderr) to this file, truncating it first.
 struct Redirect {
+    fd: u8,
     path: String,
 }
 
-/// Pull a trailing `>`/`1>` redirection out of the token list, returning the
-/// remaining command words and the redirection (if any). The last redirection
-/// to stdout wins, matching shell behavior.
+/// Pull a trailing redirection (`>`/`1>` for stdout, `2>` for stderr) out of
+/// the token list, returning the remaining command words and the redirection
+/// (if any). The last redirection wins, matching shell behavior.
 fn split_redirect(tokens: Vec<String>) -> (Vec<String>, Option<Redirect>) {
     let mut words = Vec::new();
     let mut redirect = None;
     let mut tokens = tokens.into_iter();
 
     while let Some(tok) = tokens.next() {
-        match tok.as_str() {
-            ">" | "1>" => {
+        let fd = match tok.as_str() {
+            ">" | "1>" => Some(1),
+            "2>" => Some(2),
+            _ => None,
+        };
+
+        match fd {
+            Some(fd) => {
                 if let Some(path) = tokens.next() {
-                    redirect = Some(Redirect { path });
+                    redirect = Some(Redirect { fd, path });
                 }
             }
-            _ => words.push(tok),
+            None => words.push(tok),
         }
     }
 
@@ -150,10 +157,12 @@ fn open_redirect(redirect: &Redirect) -> io::Result<fs::File> {
     fs::File::create(&redirect.path)
 }
 
-/// Send a builtin's output line either to its redirect file or to stdout.
+/// Send a builtin's output line either to its redirect file or to stdout. A
+/// stderr redirect (`2>`) does not capture the builtin's stdout, but its target
+/// file is still created (and left empty), matching shell behavior.
 fn emit(out: String, redirect: &Option<Redirect>) -> Action {
     match redirect {
-        Some(r) => {
+        Some(r) if r.fd == 1 => {
             match open_redirect(r) {
                 Ok(mut file) => {
                     let _ = writeln!(file, "{out}");
@@ -161,6 +170,12 @@ fn emit(out: String, redirect: &Option<Redirect>) -> Action {
                 Err(e) => eprintln!("{}: {e}", r.path),
             }
             Action::Continue
+        }
+        Some(r) => {
+            if let Err(e) = open_redirect(r) {
+                eprintln!("{}: {e}", r.path);
+            }
+            Action::Print(out)
         }
         None => Action::Print(out),
     }
@@ -228,7 +243,11 @@ fn run_external(program: &str, args: &[String], redirect: &Option<Redirect>) {
     if let Some(r) = redirect {
         match open_redirect(r) {
             Ok(file) => {
-                command.stdout(file);
+                if r.fd == 2 {
+                    command.stderr(file);
+                } else {
+                    command.stdout(file);
+                }
             }
             Err(e) => {
                 eprintln!("{}: {e}", r.path);
@@ -438,6 +457,28 @@ mod tests {
         let (words, redirect) = split_redirect(tokenize("echo hi 1> out"));
         assert_eq!(words, vec!["echo", "hi"]);
         assert_eq!(redirect.unwrap().path, "out");
+    }
+
+    #[test]
+    fn split_redirect_handles_stderr() {
+        let (words, redirect) = split_redirect(tokenize("ls nonexistent 2> err.log"));
+        assert_eq!(words, vec!["ls", "nonexistent"]);
+        let r = redirect.unwrap();
+        assert_eq!(r.fd, 2);
+        assert_eq!(r.path, "err.log");
+    }
+
+    #[test]
+    fn echo_stderr_redirect_keeps_stdout_and_creates_empty_file() {
+        let path = env::temp_dir().join("ccsh_test_echo_stderr_redirect.txt");
+        let _ = fs::remove_file(&path);
+
+        let input = format!("echo hello 2> {}\n", path.display());
+        let out = check_input(&input, OsStr::new("")).printed().unwrap();
+
+        assert_eq!(out, "hello"); // stdout still goes to the terminal
+        assert_eq!(fs::read_to_string(&path).unwrap(), ""); // file created, empty
+        let _ = fs::remove_file(&path);
     }
 
     #[test]
