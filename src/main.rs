@@ -127,7 +127,7 @@ fn check_input(input: &str, path_var: &OsStr) -> Action {
                 run_external(&program, &args);
                 Action::Continue
             } else {
-                Action::Print(format!("{program}: not found"))
+                Action::Print(format!("{program}: command not found"))
             }
         }
     }
@@ -204,6 +204,6 @@ mod tests {
         let out = check_input("doesnotexist\n", OsStr::new(""))
             .printed()
             .unwrap();
-        assert_eq!(out, "doesnotexist: not found");
+        assert_eq!(out, "doesnotexist: command not found");
     }
 }
