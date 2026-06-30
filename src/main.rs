@@ -38,9 +38,20 @@ fn tokenize(input: &str) -> Vec<String> {
                 current.push(c);
             }
         } else if in_double {
-            // Backslash handling inside double quotes is a later stage.
             if c == '"' {
                 in_double = false;
+            } else if c == '\\' {
+                // Inside double quotes a backslash only escapes ", \, $, ` and a
+                // newline; before anything else it stays literal.
+                match chars.next() {
+                    Some(n @ ('"' | '\\' | '$' | '`')) => current.push(n),
+                    Some('\n') => {} // line continuation
+                    Some(n) => {
+                        current.push('\\');
+                        current.push(n);
+                    }
+                    None => current.push('\\'),
+                }
             } else {
                 current.push(c);
             }
@@ -286,6 +297,33 @@ mod tests {
             .printed()
             .unwrap();
         assert_eq!(out, "foobar");
+    }
+
+    #[test]
+    fn backslash_in_double_escapes_backslash() {
+        // Inside "...": \\ -> \, while single quotes stay literal.
+        let out = check_input("echo \"script'hello'\\\\'world\"\n", OsStr::new(""))
+            .printed()
+            .unwrap();
+        assert_eq!(out, "script'hello'\\'world");
+    }
+
+    #[test]
+    fn backslash_in_double_escapes_quote() {
+        // Inside "...": \" -> a literal double quote.
+        let out = check_input("echo \"a\\\"b\"\n", OsStr::new(""))
+            .printed()
+            .unwrap();
+        assert_eq!(out, "a\"b");
+    }
+
+    #[test]
+    fn backslash_in_double_kept_before_other_char() {
+        // Inside "...": \z is not an escape, so the backslash is kept.
+        let out = check_input("echo \"a\\zb\"\n", OsStr::new(""))
+            .printed()
+            .unwrap();
+        assert_eq!(out, "a\\zb");
     }
 
     #[test]
