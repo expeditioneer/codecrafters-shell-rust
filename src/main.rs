@@ -16,13 +16,15 @@ enum Command {
     Empty,
 }
 
-/// Split a command line into tokens, honoring single quotes: everything between
-/// a pair of `'` is taken literally (spaces included) and the quotes themselves
-/// are removed. Segments that touch without whitespace join into one token.
+/// Split a command line into tokens, honoring single and double quotes: the
+/// contents of a `'...'` or `"..."` span are taken literally (spaces included)
+/// and the quotes themselves are removed. The other quote character is literal
+/// inside a span. Segments that touch without whitespace join into one token.
 fn tokenize(input: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut in_single = false;
+    let mut in_double = false;
     let mut has_token = false; // a token started (so even `''` yields an empty arg)
 
     for c in input.chars() {
@@ -32,8 +34,17 @@ fn tokenize(input: &str) -> Vec<String> {
             } else {
                 current.push(c);
             }
+        } else if in_double {
+            if c == '"' {
+                in_double = false;
+            } else {
+                current.push(c);
+            }
         } else if c == '\'' {
             in_single = true;
+            has_token = true;
+        } else if c == '"' {
+            in_double = true;
             has_token = true;
         } else if c.is_whitespace() {
             if has_token {
@@ -241,6 +252,22 @@ mod tests {
             .printed()
             .unwrap();
         assert_eq!(out, "hello   world end");
+    }
+
+    #[test]
+    fn echo_double_quotes() {
+        let out = check_input("echo \"hello test\"\n", OsStr::new(""))
+            .printed()
+            .unwrap();
+        assert_eq!(out, "hello test");
+    }
+
+    #[test]
+    fn double_quotes_preserve_spaces_and_inner_single_quote() {
+        let out = check_input("echo \"quz  it's\"  bar\n", OsStr::new(""))
+            .printed()
+            .unwrap();
+        assert_eq!(out, "quz  it's bar");
     }
 
     #[test]
