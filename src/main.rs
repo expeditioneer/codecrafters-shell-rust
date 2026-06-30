@@ -367,8 +367,59 @@ fn run_external(program: &str, args: &[String], redirect: &Option<Redirect>) {
     }
 }
 
+/// Split a token list on `|` into one word list per pipeline stage.
+fn split_pipeline(tokens: Vec<String>) -> Vec<Vec<String>> {
+    tokens.split(|tok| tok == "|").map(<[String]>::to_vec).collect()
+}
+
+/// Run a pipeline of external commands, wiring each stage's stdout into the
+/// next stage's stdin. The first stage reads the terminal; the last writes to
+/// it.
+fn run_pipeline(tokens: Vec<String>) {
+    let segments = split_pipeline(tokens);
+    let stage_count = segments.len();
+
+    let mut children: Vec<process::Child> = Vec::new();
+    let mut previous_stdout: Option<process::ChildStdout> = None;
+
+    for (index, segment) in segments.iter().enumerate() {
+        let Some((program, args)) = segment.split_first() else {
+            continue;
+        };
+
+        let mut command = process::Command::new(program);
+        command.args(args);
+
+        if let Some(stdout) = previous_stdout.take() {
+            command.stdin(stdout);
+        }
+        if index < stage_count - 1 {
+            command.stdout(process::Stdio::piped());
+        }
+
+        match command.spawn() {
+            Ok(mut child) => {
+                previous_stdout = child.stdout.take();
+                children.push(child);
+            }
+            Err(_) => eprintln!("{program}: command not found"),
+        }
+    }
+
+    for mut child in children {
+        let _ = child.wait();
+    }
+}
+
 fn check_input(input: &str, path_var: &OsStr) -> Action {
-    let (words, redirect) = split_redirect(tokenize(input));
+    let tokens = tokenize(input);
+
+    if tokens.iter().any(|tok| tok == "|") {
+        run_pipeline(tokens);
+        return Action::Continue;
+    }
+
+    let (words, redirect) = split_redirect(tokens);
 
     match Command::from_words(words) {
         Command::Empty => Action::Continue,
@@ -670,6 +721,22 @@ mod tests {
         assert_eq!(out, vec!["custom_exe_42 "]); // only the executable
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_pipeline_separates_stages() {
+        assert_eq!(
+            split_pipeline(tokenize("cat /tmp/file | wc -l")),
+            vec![
+                vec!["cat".to_string(), "/tmp/file".to_string()],
+                vec!["wc".to_string(), "-l".to_string()],
+            ]
+        );
+    }
+
+    #[test]
+    fn split_pipeline_single_command_is_one_stage() {
+        assert_eq!(split_pipeline(tokenize("ls -1")).len(), 1);
     }
 
     #[test]
