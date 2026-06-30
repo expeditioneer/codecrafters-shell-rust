@@ -3,10 +3,11 @@ use std::io::{self, Write};
 use std::process;
 use std::{env, fs, path::PathBuf};
 
-const BUILTIN_COMMANDS: [&str; 4] = ["echo", "exit", "pwd", "type"];
+const BUILTIN_COMMANDS: [&str; 5] = ["cd", "echo", "exit", "pwd", "type"];
 
 /// A parsed command line.
 enum Command {
+    Cd { path: String },
     Echo { args: Vec<String> },
     Exit { code: i32 },
     Pwd,
@@ -26,6 +27,9 @@ impl Command {
         let args: Vec<String> = tokens.collect();
 
         match name.as_str() {
+            "cd" => Command::Cd {
+                path: args.into_iter().next().unwrap_or_default(),
+            },
             "echo" => Command::Echo { args },
             "exit" => {
                 // `exit` defaults to status 0; `exit <code>` uses the given code.
@@ -108,6 +112,11 @@ fn run_external(program: &str, args: &[String]) {
 fn check_input(input: &str, path_var: &OsStr) -> Action {
     match Command::parse(input) {
         Command::Empty => Action::Continue,
+
+        Command::Cd { path } => match env::set_current_dir(&path) {
+            Ok(()) => Action::Continue,
+            Err(_) => Action::Print(format!("cd: {path}: No such file or directory")),
+        },
 
         Command::Exit { code } => Action::Exit(code),
 
@@ -192,7 +201,18 @@ mod tests {
         assert_eq!(out, expected);
     }
 
+    #[test]
+    fn cd_nonexistent_path() {
+        // A missing directory must not change the cwd (keeps this test safe to
+        // run in parallel with pwd_command) and reports the standard error.
+        let out = check_input("cd /no/such/dir/xyz123\n", OsStr::new(""))
+            .printed()
+            .unwrap();
+        assert_eq!(out, "cd: /no/such/dir/xyz123: No such file or directory");
+    }
+
     #[rstest]
+    #[case::cd_cmd("cd")]
     #[case::echo_cmd("echo")]
     #[case::exit_cmd("exit")]
     #[case::pwd_cmd("pwd")]
