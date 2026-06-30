@@ -16,10 +16,12 @@ enum Command {
     Empty,
 }
 
-/// Split a command line into tokens, honoring single and double quotes: the
-/// contents of a `'...'` or `"..."` span are taken literally (spaces included)
-/// and the quotes themselves are removed. The other quote character is literal
-/// inside a span. Segments that touch without whitespace join into one token.
+/// Split a command line into tokens, honoring quoting and backslash escapes:
+/// the contents of a `'...'` or `"..."` span are taken literally (spaces
+/// included) with the quotes removed, and the other quote character is literal
+/// inside a span. Outside quotes a backslash escapes the next character (so
+/// `\ ` is a literal space, `\\` a literal backslash). Segments that touch
+/// without whitespace join into one token.
 fn tokenize(input: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
@@ -27,7 +29,8 @@ fn tokenize(input: &str) -> Vec<String> {
     let mut in_double = false;
     let mut has_token = false; // a token started (so even `''` yields an empty arg)
 
-    for c in input.chars() {
+    let mut chars = input.chars();
+    while let Some(c) = chars.next() {
         if in_single {
             if c == '\'' {
                 in_single = false;
@@ -35,10 +38,17 @@ fn tokenize(input: &str) -> Vec<String> {
                 current.push(c);
             }
         } else if in_double {
+            // Backslash handling inside double quotes is a later stage.
             if c == '"' {
                 in_double = false;
             } else {
                 current.push(c);
+            }
+        } else if c == '\\' {
+            // Outside quotes: the next character is taken literally.
+            if let Some(next) = chars.next() {
+                current.push(next);
+                has_token = true;
             }
         } else if c == '\'' {
             in_single = true;
@@ -276,6 +286,29 @@ mod tests {
             .printed()
             .unwrap();
         assert_eq!(out, "foobar");
+    }
+
+    #[test]
+    fn backslash_escapes_space() {
+        // `a\ b` is a single token "a b"; backslash makes the space literal.
+        let out = check_input("echo a\\ b\n", OsStr::new(""))
+            .printed()
+            .unwrap();
+        assert_eq!(out, "a b");
+    }
+
+    #[test]
+    fn backslash_escapes_quote() {
+        // `\'` is a literal apostrophe, not the start of a quoted span.
+        let out = check_input("echo world\\'s\n", OsStr::new(""))
+            .printed()
+            .unwrap();
+        assert_eq!(out, "world's");
+    }
+
+    #[test]
+    fn tokenize_escaped_space_is_single_token() {
+        assert_eq!(tokenize("a\\ b"), vec!["a b"]);
     }
 
     #[test]
