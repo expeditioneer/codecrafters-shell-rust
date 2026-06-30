@@ -42,6 +42,7 @@
             packages = [
               rust
               pkgs.gcc # provides the `cc` linker cargo needs
+              pkgs.codecrafters-cli # `codecrafters test` / `submit` (runs server-side, no local Docker)
             ];
 
             env.RUST_BACKTRACE = "1";
