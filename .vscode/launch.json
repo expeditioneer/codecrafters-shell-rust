@@ -1,0 +1,28 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "Debug Rust Program",
+            "type": "lldb",
+            "request": "launch",
+            "cargo": {
+                "args": [
+                    "run",
+                    "--bin=codecrafters-shell"
+                ]
+            },
+            "args": []
+        },
+        {
+            "name": "Debug unit tests in executable codecrafters_shell",
+            "type": "lldb",
+            "request": "launch",
+            "cargo": {
+                "args": [
+                    "test",
+                    "--bin=codecrafters-shell"
+                ]
+            }
+        }
+    ]
+}

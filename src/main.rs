@@ -1,7 +1,209 @@
-#[allow(unused_imports)]
+use std::ffi::OsStr;
 use std::io::{self, Write};
+use std::process;
+use std::{env, fs, path::PathBuf};
+
+const BUILTIN_COMMANDS: [&str; 3] = ["echo", "exit", "type"];
+
+/// A parsed command line.
+enum Command {
+    Echo { args: Vec<String> },
+    Exit { code: i32 },
+    Type { target: String },
+    External { program: String, args: Vec<String> },
+    Empty,
+}
+
+impl Command {
+    fn parse(input: &str) -> Command {
+        // Pre-quoting: simple whitespace tokenization is enough.
+        let mut tokens = input.split_whitespace().map(String::from);
+
+        let Some(name) = tokens.next() else {
+            return Command::Empty;
+        };
+        let args: Vec<String> = tokens.collect();
+
+        match name.as_str() {
+            "echo" => Command::Echo { args },
+            "exit" => {
+                // `exit` defaults to status 0; `exit <code>` uses the given code.
+                let code = args.first().and_then(|s| s.parse().ok()).unwrap_or(0);
+                Command::Exit { code }
+            }
+            "type" => Command::Type {
+                target: args.into_iter().next().unwrap_or_default(),
+            },
+            _ => Command::External {
+                program: name,
+                args,
+            },
+        }
+    }
+}
+
+/// What the REPL should do after evaluating a line.
+enum Action {
+    /// Print this line to stdout.
+    Print(String),
+    /// Terminate the shell with the given exit code.
+    Exit(i32),
+    /// Nothing to print (empty line or external program already ran).
+    Continue,
+}
+
+impl Action {
+    #[cfg(test)]
+    fn printed(self) -> Option<String> {
+        match self {
+            Action::Print(s) => Some(s),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn is_executable(path: &PathBuf) -> bool {
+    if let Ok(metadata) = fs::metadata(path) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let permissions = metadata.permissions();
+        let mode = permissions.mode();
+        // Check if any execute bit is set: owner, group, or others
+        mode & 0o111 != 0
+    } else {
+        false
+    }
+}
+
+#[cfg(windows)]
+fn is_executable(path: &PathBuf) -> bool {
+    // On Windows, just check the extension
+    if let Some(ext) = path.extension() {
+        matches!(
+            ext.to_str().map(|s| s.to_lowercase().as_str()),
+            Some("exe" | "bat" | "cmd")
+        )
+    } else {
+        false
+    }
+}
+
+fn find_command_in_path(cmd: &str, path_var: &OsStr) -> Option<PathBuf> {
+    env::split_paths(&path_var)
+        .map(|dir| dir.join(cmd)) // Build full path
+        .find(|full_path| full_path.is_file() && is_executable(full_path)) // Return the first that exists
+}
+
+/// Spawn an external program, inheriting the shell's stdio, and wait for it.
+fn run_external(program: &str, args: &[String]) {
+    match process::Command::new(program).args(args).status() {
+        Ok(_status) => {}
+        Err(e) => eprintln!("{program}: failed to execute: {e}"),
+    }
+}
+
+fn check_input(input: &str, path_var: &OsStr) -> Action {
+    match Command::parse(input) {
+        Command::Empty => Action::Continue,
+
+        Command::Exit { code } => Action::Exit(code),
+
+        Command::Echo { args } => Action::Print(args.join(" ")),
+
+        Command::Type { target } => {
+            let msg = if BUILTIN_COMMANDS.contains(&target.as_str()) {
+                format!("{target} is a shell builtin")
+            } else if let Some(path) = find_command_in_path(&target, path_var) {
+                format!("{target} is {}", path.display())
+            } else {
+                format!("{target}: not found")
+            };
+            Action::Print(msg)
+        }
+
+        Command::External { program, args } => {
+            if find_command_in_path(&program, path_var).is_some() {
+                run_external(&program, &args);
+                Action::Continue
+            } else {
+                Action::Print(format!("{program}: not found"))
+            }
+        }
+    }
+}
 
 fn main() {
-    print!("$ ");
-    io::stdout().flush().unwrap();
+    let path_var = env::var_os("PATH").expect("PATH is not set");
+    let stdin = io::stdin();
+
+    loop {
+        print!("$ ");
+        io::stdout().flush().unwrap();
+
+        let mut input = String::new();
+        if stdin.read_line(&mut input).unwrap() == 0 {
+            break; // EOF (Ctrl-D)
+        }
+
+        match check_input(&input, &path_var) {
+            Action::Print(value) => println!("{value}"),
+            Action::Continue => {}
+            Action::Exit(code) => process::exit(code),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rstest::rstest;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn echo_command() {
+        let out = check_input("echo hello\n", OsStr::new("")).printed().unwrap();
+        assert_eq!(out, "hello");
+    }
+
+    #[test]
+    fn exit_command() {
+        let action = check_input("exit\n", OsStr::new(""));
+        assert!(matches!(action, Action::Exit(0)));
+    }
+
+    #[test]
+    fn exit_with_code() {
+        let action = check_input("exit 42\n", OsStr::new(""));
+        assert!(matches!(action, Action::Exit(42)));
+    }
+
+    #[rstest]
+    #[case::echo_cmd("echo")]
+    #[case::exit_cmd("exit")]
+    #[case::type_cmd("type")]
+    fn builtin_command(#[case] cmd: &str) {
+        let input: String = format!("type {}\n", cmd);
+
+        let out = check_input(&input, OsStr::new("")).printed().unwrap();
+
+        assert_eq!(out, format!("{} is a shell builtin", cmd));
+    }
+
+    #[test]
+    fn executable() {
+        let path_var = env::var_os("PATH").expect("PATH is not set");
+        let expected = find_command_in_path("ls", &path_var).expect("ls should be on PATH");
+
+        let out = check_input("type ls\n", &path_var).printed().unwrap();
+        assert_eq!(out, format!("ls is {}", expected.display()));
+    }
+
+    #[test]
+    fn unknown_command() {
+        let out = check_input("doesnotexist\n", OsStr::new(""))
+            .printed()
+            .unwrap();
+        assert_eq!(out, "doesnotexist: not found");
+    }
 }
