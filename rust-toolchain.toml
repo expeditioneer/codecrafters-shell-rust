@@ -1,0 +1,8 @@
+# Single source of truth for the Rust toolchain version.
+# Matches the CodeCrafters buildpack (rust-1.91).
+#
+# - rustup honors this automatically inside the project directory.
+# - flake.nix consumes it via `rust-bin.fromRustupToolchainFile`.
+[toolchain]
+channel = "1.91.0"
+components = ["rust-src", "rust-analyzer", "clippy", "rustfmt"]
