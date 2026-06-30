@@ -3,7 +3,64 @@ use std::io::{self, Write};
 use std::process;
 use std::{env, fs, path::PathBuf};
 
+use rustyline::completion::{Completer, Pair};
+use rustyline::error::ReadlineError;
+use rustyline::highlight::Highlighter;
+use rustyline::hint::Hinter;
+use rustyline::history::DefaultHistory;
+use rustyline::validate::Validator;
+use rustyline::{Context, Editor, Helper};
+
 const BUILTIN_COMMANDS: [&str; 5] = ["cd", "echo", "exit", "pwd", "type"];
+
+/// Completions for a command name being typed at the start of the line: the
+/// matching builtins, each with a trailing space so the next word can follow.
+fn builtin_completions(prefix: &str) -> Vec<String> {
+    BUILTIN_COMMANDS
+        .iter()
+        .filter(|builtin| builtin.starts_with(prefix))
+        .map(|builtin| format!("{builtin} "))
+        .collect()
+}
+
+/// Tab-completion provider for the line editor.
+struct ShellHelper;
+
+impl Completer for ShellHelper {
+    type Candidate = Pair;
+
+    fn complete(
+        &self,
+        line: &str,
+        pos: usize,
+        _ctx: &Context<'_>,
+    ) -> rustyline::Result<(usize, Vec<Pair>)> {
+        let prefix = &line[..pos];
+
+        // Only complete the command name (the first word).
+        if prefix.contains(char::is_whitespace) {
+            return Ok((pos, Vec::new()));
+        }
+
+        let candidates = builtin_completions(prefix)
+            .into_iter()
+            .map(|replacement| Pair {
+                display: replacement.trim_end().to_string(),
+                replacement,
+            })
+            .collect();
+
+        Ok((0, candidates))
+    }
+}
+
+// The line editor needs these traits too; the defaults are fine for now.
+impl Hinter for ShellHelper {
+    type Hint = String;
+}
+impl Highlighter for ShellHelper {}
+impl Validator for ShellHelper {}
+impl Helper for ShellHelper {}
 
 /// A parsed command line.
 enum Command {
@@ -327,21 +384,24 @@ fn check_input(input: &str, path_var: &OsStr) -> Action {
 
 fn main() {
     let path_var = env::var_os("PATH").expect("PATH is not set");
-    let stdin = io::stdin();
+
+    let mut editor: Editor<ShellHelper, DefaultHistory> =
+        Editor::new().expect("failed to initialize line editor");
+    editor.set_helper(Some(ShellHelper));
 
     loop {
-        print!("$ ");
-        io::stdout().flush().unwrap();
-
-        let mut input = String::new();
-        if stdin.read_line(&mut input).unwrap() == 0 {
-            break; // EOF (Ctrl-D)
-        }
-
-        match check_input(&input, &path_var) {
-            Action::Print(value) => println!("{value}"),
-            Action::Continue => {}
-            Action::Exit(code) => process::exit(code),
+        match editor.readline("$ ") {
+            Ok(line) => match check_input(&line, &path_var) {
+                Action::Print(value) => println!("{value}"),
+                Action::Continue => {}
+                Action::Exit(code) => process::exit(code),
+            },
+            Err(ReadlineError::Interrupted) => {} // Ctrl-C: start a fresh line
+            Err(ReadlineError::Eof) => break,     // Ctrl-D
+            Err(e) => {
+                eprintln!("error: {e}");
+                break;
+            }
         }
     }
 }
@@ -537,6 +597,17 @@ mod tests {
         assert!(matches!(action, Action::Continue));
         assert_eq!(fs::read_to_string(&path).unwrap(), "hello world\n");
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn completes_builtin_with_trailing_space() {
+        assert_eq!(builtin_completions("ech"), vec!["echo "]);
+        assert_eq!(builtin_completions("ex"), vec!["exit "]);
+    }
+
+    #[test]
+    fn completes_nothing_for_unknown_prefix() {
+        assert!(builtin_completions("xyz").is_empty());
     }
 
     #[test]
