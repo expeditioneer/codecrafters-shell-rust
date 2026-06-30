@@ -310,6 +310,11 @@ fn read_history_lines(contents: &str) -> Vec<String> {
         .collect()
 }
 
+/// Serialize history entries for a history file: one entry per line.
+fn history_file_contents(entries: &[String]) -> String {
+    entries.iter().map(|entry| format!("{entry}\n")).collect()
+}
+
 /// Format the `history` builtin output: each entry numbered from 1, optionally
 /// limited to the last `n` entries when the first arg is a count.
 fn format_history(history: &[String], args: &[String]) -> Vec<String> {
@@ -603,6 +608,11 @@ fn main() {
                                         history.push(entry);
                                     }
                                 }
+                            }
+                        }
+                        Some("-w") => {
+                            if let Some(path) = args.get(1) {
+                                let _ = fs::write(path, history_file_contents(&history));
                             }
                         }
                         _ => {
@@ -918,6 +928,12 @@ mod tests {
             format_history(&h, &[]),
             vec!["    1  echo a", "    2  pwd"]
         );
+    }
+
+    #[test]
+    fn history_file_contents_one_per_line() {
+        let entries = vec!["echo a".to_string(), "pwd".to_string()];
+        assert_eq!(history_file_contents(&entries), "echo a\npwd\n");
     }
 
     #[test]
