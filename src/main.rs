@@ -372,37 +372,104 @@ fn split_pipeline(tokens: Vec<String>) -> Vec<Vec<String>> {
     tokens.split(|tok| tok == "|").map(<[String]>::to_vec).collect()
 }
 
-/// Run a pipeline of external commands, wiring each stage's stdout into the
-/// next stage's stdin. The first stage reads the terminal; the last writes to
-/// it.
-fn run_pipeline(tokens: Vec<String>) {
+/// What a pipeline stage reads on stdin: the terminal, a previous external
+/// command's stdout, or the captured output of a previous builtin (none of our
+/// builtins read stdin, so a builtin only ever *produces* piped input).
+enum PipeInput {
+    Inherit,
+    FromExternal(process::ChildStdout),
+    FromBuiltin(Vec<u8>),
+}
+
+/// The stdout text a builtin produces when run inside a pipeline. `cd`/`exit`
+/// would run in a subshell, so they produce nothing and don't affect the shell.
+fn builtin_pipeline_output(command: Command, path_var: &OsStr) -> String {
+    match command {
+        Command::Echo { args } => format!("{}\n", args.join(" ")),
+        Command::Pwd => match env::current_dir() {
+            Ok(dir) => format!("{}\n", dir.display()),
+            Err(_) => String::new(),
+        },
+        Command::Type { target } => {
+            let msg = if BUILTIN_COMMANDS.contains(&target.as_str()) {
+                format!("{target} is a shell builtin")
+            } else if let Some(path) = find_command_in_path(&target, path_var) {
+                format!("{target} is {}", path.display())
+            } else {
+                format!("{target}: not found")
+            };
+            format!("{msg}\n")
+        }
+        _ => String::new(),
+    }
+}
+
+/// Run a pipeline, wiring each stage's stdout into the next stage's stdin.
+/// External stages are spawned as processes; builtin stages run in-process and
+/// hand their output to the next stage (or the terminal, if last).
+fn run_pipeline(tokens: Vec<String>, path_var: &OsStr) {
     let segments = split_pipeline(tokens);
     let stage_count = segments.len();
 
     let mut children: Vec<process::Child> = Vec::new();
-    let mut previous_stdout: Option<process::ChildStdout> = None;
+    let mut input = PipeInput::Inherit;
 
-    for (index, segment) in segments.iter().enumerate() {
-        let Some((program, args)) = segment.split_first() else {
-            continue;
-        };
+    for (index, segment) in segments.into_iter().enumerate() {
+        let is_last = index + 1 == stage_count;
+        let (words, _redirect) = split_redirect(segment);
 
-        let mut command = process::Command::new(program);
-        command.args(args);
+        match Command::from_words(words) {
+            Command::External { program, args } => {
+                let mut command = process::Command::new(&program);
+                command.args(&args);
 
-        if let Some(stdout) = previous_stdout.take() {
-            command.stdin(stdout);
-        }
-        if index < stage_count - 1 {
-            command.stdout(process::Stdio::piped());
-        }
+                // Feed stdin from the previous stage. A builtin's output is
+                // written to the spawned child's stdin after it starts.
+                let mut pending = None;
+                match input {
+                    PipeInput::Inherit => {}
+                    PipeInput::FromExternal(stdout) => {
+                        command.stdin(stdout);
+                    }
+                    PipeInput::FromBuiltin(buffer) => {
+                        command.stdin(process::Stdio::piped());
+                        pending = Some(buffer);
+                    }
+                }
+                if !is_last {
+                    command.stdout(process::Stdio::piped());
+                }
 
-        match command.spawn() {
-            Ok(mut child) => {
-                previous_stdout = child.stdout.take();
-                children.push(child);
+                match command.spawn() {
+                    Ok(mut child) => {
+                        if let (Some(buffer), Some(mut stdin)) = (pending, child.stdin.take()) {
+                            let _ = stdin.write_all(&buffer);
+                            // `stdin` drops here, closing the pipe.
+                        }
+                        input = match child.stdout.take() {
+                            Some(stdout) => PipeInput::FromExternal(stdout),
+                            None => PipeInput::Inherit,
+                        };
+                        children.push(child);
+                    }
+                    Err(_) => {
+                        eprintln!("{program}: command not found");
+                        input = PipeInput::Inherit;
+                    }
+                }
             }
-            Err(_) => eprintln!("{program}: command not found"),
+            builtin => {
+                // Builtins ignore stdin; dropping `input` closes any upstream
+                // pipe so the previous stage stops writing.
+                let output = builtin_pipeline_output(builtin, path_var);
+                if is_last {
+                    print!("{output}");
+                    let _ = io::stdout().flush();
+                    input = PipeInput::Inherit;
+                } else {
+                    input = PipeInput::FromBuiltin(output.into_bytes());
+                }
+            }
         }
     }
 
@@ -415,7 +482,7 @@ fn check_input(input: &str, path_var: &OsStr) -> Action {
     let tokens = tokenize(input);
 
     if tokens.iter().any(|tok| tok == "|") {
-        run_pipeline(tokens);
+        run_pipeline(tokens, path_var);
         return Action::Continue;
     }
 
@@ -737,6 +804,25 @@ mod tests {
     #[test]
     fn split_pipeline_single_command_is_one_stage() {
         assert_eq!(split_pipeline(tokenize("ls -1")).len(), 1);
+    }
+
+    #[test]
+    fn pipeline_builtin_output_for_type() {
+        let cmd = Command::from_words(vec!["type".to_string(), "exit".to_string()]);
+        assert_eq!(
+            builtin_pipeline_output(cmd, OsStr::new("")),
+            "exit is a shell builtin\n"
+        );
+    }
+
+    #[test]
+    fn pipeline_builtin_output_for_echo() {
+        let cmd = Command::from_words(vec![
+            "echo".to_string(),
+            "hi".to_string(),
+            "there".to_string(),
+        ]);
+        assert_eq!(builtin_pipeline_output(cmd, OsStr::new("")), "hi there\n");
     }
 
     #[test]
