@@ -13,14 +13,50 @@ use rustyline::{Context, Editor, Helper};
 
 const BUILTIN_COMMANDS: [&str; 5] = ["cd", "echo", "exit", "pwd", "type"];
 
-/// Completions for a command name being typed at the start of the line: the
-/// matching builtins, each with a trailing space so the next word can follow.
+/// Builtins matching `prefix`, each with a trailing space so the next word can
+/// follow.
 fn builtin_completions(prefix: &str) -> Vec<String> {
     BUILTIN_COMMANDS
         .iter()
         .filter(|builtin| builtin.starts_with(prefix))
         .map(|builtin| format!("{builtin} "))
         .collect()
+}
+
+/// Executables on `path` whose name matches `prefix`, each with a trailing
+/// space.
+fn executable_completions(prefix: &str, path: &OsStr) -> Vec<String> {
+    let mut names = Vec::new();
+
+    for dir in env::split_paths(&path) {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with(prefix) {
+                continue;
+            }
+            let full = entry.path();
+            if full.is_file() && is_executable(&full) {
+                names.push(format!("{name} "));
+            }
+        }
+    }
+
+    names
+}
+
+/// All command-name completions for `prefix` (builtins and `$PATH`
+/// executables), sorted and de-duplicated so identical names appear once.
+fn command_completions(prefix: &str) -> Vec<String> {
+    let mut names = builtin_completions(prefix);
+    if let Some(path) = env::var_os("PATH") {
+        names.extend(executable_completions(prefix, &path));
+    }
+    names.sort();
+    names.dedup();
+    names
 }
 
 /// Tab-completion provider for the line editor.
@@ -42,7 +78,7 @@ impl Completer for ShellHelper {
             return Ok((pos, Vec::new()));
         }
 
-        let candidates = builtin_completions(prefix)
+        let candidates = command_completions(prefix)
             .into_iter()
             .map(|replacement| Pair {
                 display: replacement.trim_end().to_string(),
@@ -608,6 +644,27 @@ mod tests {
     #[test]
     fn completes_nothing_for_unknown_prefix() {
         assert!(builtin_completions("xyz").is_empty());
+    }
+
+    #[test]
+    fn completes_executable_from_path() {
+        // Build an isolated PATH dir with one executable and one plain file.
+        let dir = env::temp_dir().join("ccsh_test_exe_completion");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("custom_exe_42");
+        fs::write(&exe, b"#!/bin/sh\n").unwrap();
+        fs::write(dir.join("custom_data"), b"x").unwrap(); // not executable
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let out = executable_completions("custom", dir.as_os_str());
+        assert_eq!(out, vec!["custom_exe_42 "]); // only the executable
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
