@@ -118,31 +118,35 @@ impl Command {
 }
 
 /// A redirection target: write the given file descriptor (1 = stdout,
-/// 2 = stderr) to this file, truncating it first.
+/// 2 = stderr) to this file, truncating it (or appending when `append`).
 struct Redirect {
     fd: u8,
     path: String,
+    append: bool,
 }
 
-/// Pull a trailing redirection (`>`/`1>` for stdout, `2>` for stderr) out of
-/// the token list, returning the remaining command words and the redirection
-/// (if any). The last redirection wins, matching shell behavior.
+/// Pull a trailing redirection out of the token list, returning the remaining
+/// command words and the redirection (if any). Operators: `>`/`1>` truncate
+/// stdout, `>>`/`1>>` append stdout, `2>` truncates stderr. The last
+/// redirection wins, matching shell behavior.
 fn split_redirect(tokens: Vec<String>) -> (Vec<String>, Option<Redirect>) {
     let mut words = Vec::new();
     let mut redirect = None;
     let mut tokens = tokens.into_iter();
 
     while let Some(tok) = tokens.next() {
-        let fd = match tok.as_str() {
-            ">" | "1>" => Some(1),
-            "2>" => Some(2),
+        // (fd, append) for the operator, if this token is one.
+        let spec = match tok.as_str() {
+            ">" | "1>" => Some((1, false)),
+            ">>" | "1>>" => Some((1, true)),
+            "2>" => Some((2, false)),
             _ => None,
         };
 
-        match fd {
-            Some(fd) => {
+        match spec {
+            Some((fd, append)) => {
                 if let Some(path) = tokens.next() {
-                    redirect = Some(Redirect { fd, path });
+                    redirect = Some(Redirect { fd, path, append });
                 }
             }
             None => words.push(tok),
@@ -152,9 +156,16 @@ fn split_redirect(tokens: Vec<String>) -> (Vec<String>, Option<Redirect>) {
     (words, redirect)
 }
 
-/// Open a redirection target for writing (create, truncate).
+/// Open a redirection target for writing, truncating or appending as requested.
 fn open_redirect(redirect: &Redirect) -> io::Result<fs::File> {
-    fs::File::create(&redirect.path)
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true);
+    if redirect.append {
+        options.append(true);
+    } else {
+        options.truncate(true);
+    }
+    options.open(&redirect.path)
 }
 
 /// Send a builtin's output line either to its redirect file or to stdout. A
@@ -466,6 +477,29 @@ mod tests {
         let r = redirect.unwrap();
         assert_eq!(r.fd, 2);
         assert_eq!(r.path, "err.log");
+    }
+
+    #[test]
+    fn split_redirect_handles_append_stdout() {
+        let (words, redirect) = split_redirect(tokenize("ls /tmp >> out.md"));
+        assert_eq!(words, vec!["ls", "/tmp"]);
+        let r = redirect.unwrap();
+        assert_eq!(r.fd, 1);
+        assert!(r.append);
+        assert_eq!(r.path, "out.md");
+    }
+
+    #[test]
+    fn echo_append_accumulates() {
+        let path = env::temp_dir().join("ccsh_test_append.txt");
+        let _ = fs::remove_file(&path);
+        let p = path.display();
+
+        check_input(&format!("echo first >> {p}\n"), OsStr::new(""));
+        check_input(&format!("echo second >> {p}\n"), OsStr::new(""));
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "first\nsecond\n");
+        let _ = fs::remove_file(&path);
     }
 
     #[test]
