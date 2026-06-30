@@ -3,12 +3,13 @@ use std::io::{self, Write};
 use std::process;
 use std::{env, fs, path::PathBuf};
 
-const BUILTIN_COMMANDS: [&str; 3] = ["echo", "exit", "type"];
+const BUILTIN_COMMANDS: [&str; 4] = ["echo", "exit", "pwd", "type"];
 
 /// A parsed command line.
 enum Command {
     Echo { args: Vec<String> },
     Exit { code: i32 },
+    Pwd,
     Type { target: String },
     External { program: String, args: Vec<String> },
     Empty,
@@ -31,6 +32,7 @@ impl Command {
                 let code = args.first().and_then(|s| s.parse().ok()).unwrap_or(0);
                 Command::Exit { code }
             }
+            "pwd" => Command::Pwd,
             "type" => Command::Type {
                 target: args.into_iter().next().unwrap_or_default(),
             },
@@ -111,6 +113,11 @@ fn check_input(input: &str, path_var: &OsStr) -> Action {
 
         Command::Echo { args } => Action::Print(args.join(" ")),
 
+        Command::Pwd => match env::current_dir() {
+            Ok(dir) => Action::Print(dir.display().to_string()),
+            Err(e) => Action::Print(format!("pwd: {e}")),
+        },
+
         Command::Type { target } => {
             let msg = if BUILTIN_COMMANDS.contains(&target.as_str()) {
                 format!("{target} is a shell builtin")
@@ -178,9 +185,17 @@ mod tests {
         assert!(matches!(action, Action::Exit(42)));
     }
 
+    #[test]
+    fn pwd_command() {
+        let expected = env::current_dir().unwrap().display().to_string();
+        let out = check_input("pwd\n", OsStr::new("")).printed().unwrap();
+        assert_eq!(out, expected);
+    }
+
     #[rstest]
     #[case::echo_cmd("echo")]
     #[case::exit_cmd("exit")]
+    #[case::pwd_cmd("pwd")]
     #[case::type_cmd("type")]
     fn builtin_command(#[case] cmd: &str) {
         let input: String = format!("type {}\n", cmd);
