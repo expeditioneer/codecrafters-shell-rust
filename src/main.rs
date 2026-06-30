@@ -113,10 +113,19 @@ fn check_input(input: &str, path_var: &OsStr) -> Action {
     match Command::parse(input) {
         Command::Empty => Action::Continue,
 
-        Command::Cd { path } => match env::set_current_dir(&path) {
-            Ok(()) => Action::Continue,
-            Err(_) => Action::Print(format!("cd: {path}: No such file or directory")),
-        },
+        Command::Cd { path } => {
+            // Expand a leading `~` to $HOME (`~` or `~/sub`); leave `~user` alone.
+            let target = match path.strip_prefix('~') {
+                Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+                    format!("{}{rest}", env::var("HOME").unwrap_or_default())
+                }
+                _ => path.clone(),
+            };
+            match env::set_current_dir(&target) {
+                Ok(()) => Action::Continue,
+                Err(_) => Action::Print(format!("cd: {path}: No such file or directory")),
+            }
+        }
 
         Command::Exit { code } => Action::Exit(code),
 
