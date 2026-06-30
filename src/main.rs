@@ -85,8 +85,10 @@ fn tokenize(input: &str) -> Vec<String> {
 }
 
 impl Command {
-    fn parse(input: &str) -> Command {
-        let mut tokens = tokenize(input).into_iter();
+    /// Build a command from words that have already been tokenized and had any
+    /// redirections stripped out.
+    fn from_words(words: Vec<String>) -> Command {
+        let mut tokens = words.into_iter();
 
         let Some(name) = tokens.next() else {
             return Command::Empty;
@@ -112,6 +114,55 @@ impl Command {
                 args,
             },
         }
+    }
+}
+
+/// A stdout redirection target (`>` / `1>`): write output to this file,
+/// truncating it first.
+struct Redirect {
+    path: String,
+}
+
+/// Pull a trailing `>`/`1>` redirection out of the token list, returning the
+/// remaining command words and the redirection (if any). The last redirection
+/// to stdout wins, matching shell behavior.
+fn split_redirect(tokens: Vec<String>) -> (Vec<String>, Option<Redirect>) {
+    let mut words = Vec::new();
+    let mut redirect = None;
+    let mut tokens = tokens.into_iter();
+
+    while let Some(tok) = tokens.next() {
+        match tok.as_str() {
+            ">" | "1>" => {
+                if let Some(path) = tokens.next() {
+                    redirect = Some(Redirect { path });
+                }
+            }
+            _ => words.push(tok),
+        }
+    }
+
+    (words, redirect)
+}
+
+/// Open a redirection target for writing (create, truncate).
+fn open_redirect(redirect: &Redirect) -> io::Result<fs::File> {
+    fs::File::create(&redirect.path)
+}
+
+/// Send a builtin's output line either to its redirect file or to stdout.
+fn emit(out: String, redirect: &Option<Redirect>) -> Action {
+    match redirect {
+        Some(r) => {
+            match open_redirect(r) {
+                Ok(mut file) => {
+                    let _ = writeln!(file, "{out}");
+                }
+                Err(e) => eprintln!("{}: {e}", r.path),
+            }
+            Action::Continue
+        }
+        None => Action::Print(out),
     }
 }
 
@@ -168,16 +219,34 @@ fn find_command_in_path(cmd: &str, path_var: &OsStr) -> Option<PathBuf> {
         .find(|full_path| full_path.is_file() && is_executable(full_path)) // Return the first that exists
 }
 
-/// Spawn an external program, inheriting the shell's stdio, and wait for it.
-fn run_external(program: &str, args: &[String]) {
-    match process::Command::new(program).args(args).status() {
+/// Spawn an external program and wait for it. Stdio is inherited unless stdout
+/// is redirected to a file.
+fn run_external(program: &str, args: &[String], redirect: &Option<Redirect>) {
+    let mut command = process::Command::new(program);
+    command.args(args);
+
+    if let Some(r) = redirect {
+        match open_redirect(r) {
+            Ok(file) => {
+                command.stdout(file);
+            }
+            Err(e) => {
+                eprintln!("{}: {e}", r.path);
+                return;
+            }
+        }
+    }
+
+    match command.status() {
         Ok(_status) => {}
         Err(e) => eprintln!("{program}: failed to execute: {e}"),
     }
 }
 
 fn check_input(input: &str, path_var: &OsStr) -> Action {
-    match Command::parse(input) {
+    let (words, redirect) = split_redirect(tokenize(input));
+
+    match Command::from_words(words) {
         Command::Empty => Action::Continue,
 
         Command::Cd { path } => {
@@ -196,10 +265,10 @@ fn check_input(input: &str, path_var: &OsStr) -> Action {
 
         Command::Exit { code } => Action::Exit(code),
 
-        Command::Echo { args } => Action::Print(args.join(" ")),
+        Command::Echo { args } => emit(args.join(" "), &redirect),
 
         Command::Pwd => match env::current_dir() {
-            Ok(dir) => Action::Print(dir.display().to_string()),
+            Ok(dir) => emit(dir.display().to_string(), &redirect),
             Err(e) => Action::Print(format!("pwd: {e}")),
         },
 
@@ -211,12 +280,12 @@ fn check_input(input: &str, path_var: &OsStr) -> Action {
             } else {
                 format!("{target}: not found")
             };
-            Action::Print(msg)
+            emit(msg, &redirect)
         }
 
         Command::External { program, args } => {
             if find_command_in_path(&program, path_var).is_some() {
-                run_external(&program, &args);
+                run_external(&program, &args, &redirect);
                 Action::Continue
             } else {
                 Action::Print(format!("{program}: command not found"))
@@ -355,6 +424,33 @@ mod tests {
             tokenize("cat '/tmp/ant/f   2' '/tmp/ant/f   35'"),
             vec!["cat", "/tmp/ant/f   2", "/tmp/ant/f   35"]
         );
+    }
+
+    #[test]
+    fn split_redirect_extracts_target() {
+        let (words, redirect) = split_redirect(tokenize("ls -1 /tmp > out.md"));
+        assert_eq!(words, vec!["ls", "-1", "/tmp"]);
+        assert_eq!(redirect.unwrap().path, "out.md");
+    }
+
+    #[test]
+    fn split_redirect_handles_fd1() {
+        let (words, redirect) = split_redirect(tokenize("echo hi 1> out"));
+        assert_eq!(words, vec!["echo", "hi"]);
+        assert_eq!(redirect.unwrap().path, "out");
+    }
+
+    #[test]
+    fn echo_redirect_writes_file() {
+        let path = env::temp_dir().join("ccsh_test_echo_redirect.txt");
+        let _ = fs::remove_file(&path);
+
+        let input = format!("echo hello world > {}\n", path.display());
+        let action = check_input(&input, OsStr::new(""));
+
+        assert!(matches!(action, Action::Continue));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "hello world\n");
+        let _ = fs::remove_file(&path);
     }
 
     #[test]
