@@ -301,6 +301,15 @@ enum Action {
     Continue,
 }
 
+/// Parse a history file's contents into entries (one non-empty line each).
+fn read_history_lines(contents: &str) -> Vec<String> {
+    contents
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(String::from)
+        .collect()
+}
+
 /// Format the `history` builtin output: each entry numbered from 1, optionally
 /// limited to the last `n` entries when the first arg is a count.
 fn format_history(history: &[String], args: &[String]) -> Vec<String> {
@@ -585,11 +594,23 @@ fn main() {
                     Action::Print(value) => println!("{value}"),
                     Action::Continue => {}
                     Action::Exit(code) => process::exit(code),
-                    Action::History(args) => {
-                        for entry in format_history(&history, &args) {
-                            println!("{entry}");
+                    Action::History(args) => match args.first().map(String::as_str) {
+                        Some("-r") => {
+                            if let Some(path) = args.get(1) {
+                                if let Ok(contents) = fs::read_to_string(path) {
+                                    for entry in read_history_lines(&contents) {
+                                        let _ = editor.add_history_entry(entry.as_str());
+                                        history.push(entry);
+                                    }
+                                }
+                            }
                         }
-                    }
+                        _ => {
+                            for entry in format_history(&history, &args) {
+                                println!("{entry}");
+                            }
+                        }
+                    },
                 }
             }
             Err(ReadlineError::Interrupted) => {} // Ctrl-C: start a fresh line
@@ -896,6 +917,15 @@ mod tests {
         assert_eq!(
             format_history(&h, &[]),
             vec!["    1  echo a", "    2  pwd"]
+        );
+    }
+
+    #[test]
+    fn read_history_lines_skips_blanks() {
+        let contents = "echo pineapple banana\necho apple pineapple\n\n";
+        assert_eq!(
+            read_history_lines(contents),
+            vec!["echo pineapple banana", "echo apple pineapple"]
         );
     }
 
