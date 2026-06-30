@@ -16,10 +16,45 @@ enum Command {
     Empty,
 }
 
+/// Split a command line into tokens, honoring single quotes: everything between
+/// a pair of `'` is taken literally (spaces included) and the quotes themselves
+/// are removed. Segments that touch without whitespace join into one token.
+fn tokenize(input: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut has_token = false; // a token started (so even `''` yields an empty arg)
+
+    for c in input.chars() {
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            } else {
+                current.push(c);
+            }
+        } else if c == '\'' {
+            in_single = true;
+            has_token = true;
+        } else if c.is_whitespace() {
+            if has_token {
+                tokens.push(std::mem::take(&mut current));
+                has_token = false;
+            }
+        } else {
+            current.push(c);
+            has_token = true;
+        }
+    }
+
+    if has_token {
+        tokens.push(current);
+    }
+    tokens
+}
+
 impl Command {
     fn parse(input: &str) -> Command {
-        // Pre-quoting: simple whitespace tokenization is enough.
-        let mut tokens = input.split_whitespace().map(String::from);
+        let mut tokens = tokenize(input).into_iter();
 
         let Some(name) = tokens.next() else {
             return Command::Empty;
@@ -189,6 +224,39 @@ mod tests {
     fn echo_command() {
         let out = check_input("echo hello\n", OsStr::new("")).printed().unwrap();
         assert_eq!(out, "hello");
+    }
+
+    #[test]
+    fn echo_single_quotes() {
+        let out = check_input("echo 'test script'\n", OsStr::new(""))
+            .printed()
+            .unwrap();
+        assert_eq!(out, "test script");
+    }
+
+    #[test]
+    fn single_quotes_preserve_inner_spaces() {
+        // Spaces inside quotes are literal; unquoted runs of spaces collapse.
+        let out = check_input("echo 'hello   world'   end\n", OsStr::new(""))
+            .printed()
+            .unwrap();
+        assert_eq!(out, "hello   world end");
+    }
+
+    #[test]
+    fn adjacent_quoted_segments_join() {
+        let out = check_input("echo 'foo''bar'\n", OsStr::new(""))
+            .printed()
+            .unwrap();
+        assert_eq!(out, "foobar");
+    }
+
+    #[test]
+    fn tokenize_quoted_arg_is_single_token() {
+        assert_eq!(
+            tokenize("cat '/tmp/ant/f   2' '/tmp/ant/f   35'"),
+            vec!["cat", "/tmp/ant/f   2", "/tmp/ant/f   35"]
+        );
     }
 
     #[test]
