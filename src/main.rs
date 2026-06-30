@@ -127,8 +127,8 @@ struct Redirect {
 
 /// Pull a trailing redirection out of the token list, returning the remaining
 /// command words and the redirection (if any). Operators: `>`/`1>` truncate
-/// stdout, `>>`/`1>>` append stdout, `2>` truncates stderr. The last
-/// redirection wins, matching shell behavior.
+/// stdout, `>>`/`1>>` append stdout, `2>` truncates stderr, `2>>` appends
+/// stderr. The last redirection wins, matching shell behavior.
 fn split_redirect(tokens: Vec<String>) -> (Vec<String>, Option<Redirect>) {
     let mut words = Vec::new();
     let mut redirect = None;
@@ -140,6 +140,7 @@ fn split_redirect(tokens: Vec<String>) -> (Vec<String>, Option<Redirect>) {
             ">" | "1>" => Some((1, false)),
             ">>" | "1>>" => Some((1, true)),
             "2>" => Some((2, false)),
+            "2>>" => Some((2, true)),
             _ => None,
         };
 
@@ -487,6 +488,16 @@ mod tests {
         assert_eq!(r.fd, 1);
         assert!(r.append);
         assert_eq!(r.path, "out.md");
+    }
+
+    #[test]
+    fn split_redirect_handles_append_stderr() {
+        let (words, redirect) = split_redirect(tokenize("ls x 2>> err.log"));
+        assert_eq!(words, vec!["ls", "x"]);
+        let r = redirect.unwrap();
+        assert_eq!(r.fd, 2);
+        assert!(r.append);
+        assert_eq!(r.path, "err.log");
     }
 
     #[test]
