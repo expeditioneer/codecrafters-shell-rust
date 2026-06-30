@@ -9,7 +9,7 @@ use rustyline::highlight::Highlighter;
 use rustyline::hint::Hinter;
 use rustyline::history::DefaultHistory;
 use rustyline::validate::Validator;
-use rustyline::{Context, Editor, Helper};
+use rustyline::{CompletionType, Config, Context, Editor, Helper};
 
 const BUILTIN_COMMANDS: [&str; 5] = ["cd", "echo", "exit", "pwd", "type"];
 
@@ -421,8 +421,13 @@ fn check_input(input: &str, path_var: &OsStr) -> Action {
 fn main() {
     let path_var = env::var_os("PATH").expect("PATH is not set");
 
+    // List mode gives readline semantics: complete the longest common prefix,
+    // ring the bell when ambiguous, and list all matches on a second TAB.
+    let config = Config::builder()
+        .completion_type(CompletionType::List)
+        .build();
     let mut editor: Editor<ShellHelper, DefaultHistory> =
-        Editor::new().expect("failed to initialize line editor");
+        Editor::with_config(config).expect("failed to initialize line editor");
     editor.set_helper(Some(ShellHelper));
 
     loop {
