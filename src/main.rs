@@ -11,7 +11,7 @@ use rustyline::history::DefaultHistory;
 use rustyline::validate::Validator;
 use rustyline::{CompletionType, Config, Context, Editor, Helper};
 
-const BUILTIN_COMMANDS: [&str; 5] = ["cd", "echo", "exit", "pwd", "type"];
+const BUILTIN_COMMANDS: [&str; 6] = ["cd", "echo", "exit", "history", "pwd", "type"];
 
 /// Builtins matching `prefix`, each with a trailing space so the next word can
 /// follow.
@@ -103,6 +103,7 @@ enum Command {
     Cd { path: String },
     Echo { args: Vec<String> },
     Exit { code: i32 },
+    History { args: Vec<String> },
     Pwd,
     Type { target: String },
     External { program: String, args: Vec<String> },
@@ -198,6 +199,7 @@ impl Command {
                 let code = args.first().and_then(|s| s.parse().ok()).unwrap_or(0);
                 Command::Exit { code }
             }
+            "history" => Command::History { args },
             "pwd" => Command::Pwd,
             "type" => Command::Type {
                 target: args.into_iter().next().unwrap_or_default(),
@@ -292,8 +294,27 @@ enum Action {
     Print(String),
     /// Terminate the shell with the given exit code.
     Exit(i32),
+    /// Show the command history (the `history` builtin); the args carry an
+    /// optional entry count. Handled in `main`, which owns the history.
+    History(Vec<String>),
     /// Nothing to print (empty line or external program already ran).
     Continue,
+}
+
+/// Format the `history` builtin output: each entry numbered from 1, optionally
+/// limited to the last `n` entries when the first arg is a count.
+fn format_history(history: &[String], args: &[String]) -> Vec<String> {
+    let start = match args.first().and_then(|n| n.parse::<usize>().ok()) {
+        Some(count) => history.len().saturating_sub(count),
+        None => 0,
+    };
+
+    history
+        .iter()
+        .enumerate()
+        .skip(start)
+        .map(|(index, entry)| format!("{:>5}  {entry}", index + 1))
+        .collect()
 }
 
 impl Action {
@@ -507,6 +528,8 @@ fn check_input(input: &str, path_var: &OsStr) -> Action {
 
         Command::Exit { code } => Action::Exit(code),
 
+        Command::History { args } => Action::History(args),
+
         Command::Echo { args } => emit(args.join(" "), &redirect),
 
         Command::Pwd => match env::current_dir() {
@@ -548,13 +571,27 @@ fn main() {
         Editor::with_config(config).expect("failed to initialize line editor");
     editor.set_helper(Some(ShellHelper));
 
+    // Our own record of entered commands, for the `history` builtin.
+    let mut history: Vec<String> = Vec::new();
+
     loop {
         match editor.readline("$ ") {
-            Ok(line) => match check_input(&line, &path_var) {
-                Action::Print(value) => println!("{value}"),
-                Action::Continue => {}
-                Action::Exit(code) => process::exit(code),
-            },
+            Ok(line) => {
+                if !line.trim().is_empty() {
+                    let _ = editor.add_history_entry(line.as_str()); // up/down recall
+                    history.push(line.clone());
+                }
+                match check_input(&line, &path_var) {
+                    Action::Print(value) => println!("{value}"),
+                    Action::Continue => {}
+                    Action::Exit(code) => process::exit(code),
+                    Action::History(args) => {
+                        for entry in format_history(&history, &args) {
+                            println!("{entry}");
+                        }
+                    }
+                }
+            }
             Err(ReadlineError::Interrupted) => {} // Ctrl-C: start a fresh line
             Err(ReadlineError::Eof) => break,     // Ctrl-D
             Err(e) => {
@@ -835,6 +872,40 @@ mod tests {
     fn exit_with_code() {
         let action = check_input("exit 42\n", OsStr::new(""));
         assert!(matches!(action, Action::Exit(42)));
+    }
+
+    #[test]
+    fn type_history_is_builtin() {
+        let out = check_input("type history\n", OsStr::new(""))
+            .printed()
+            .unwrap();
+        assert_eq!(out, "history is a shell builtin");
+    }
+
+    #[test]
+    fn history_command_parses_to_history_action() {
+        assert!(matches!(
+            check_input("history\n", OsStr::new("")),
+            Action::History(_)
+        ));
+    }
+
+    #[test]
+    fn history_format_numbers_entries() {
+        let h = vec!["echo a".to_string(), "pwd".to_string()];
+        assert_eq!(
+            format_history(&h, &[]),
+            vec!["    1  echo a", "    2  pwd"]
+        );
+    }
+
+    #[test]
+    fn history_format_limits_to_last_n() {
+        let h = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        assert_eq!(
+            format_history(&h, &["2".to_string()]),
+            vec!["    2  b", "    3  c"]
+        );
     }
 
     #[test]
