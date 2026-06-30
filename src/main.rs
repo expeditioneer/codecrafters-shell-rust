@@ -585,8 +585,10 @@ fn main() {
         Editor::with_config(config).expect("failed to initialize line editor");
     editor.set_helper(Some(ShellHelper));
 
-    // Our own record of entered commands, for the `history` builtin.
+    // Our own record of entered commands, for the `history` builtin, plus a
+    // marker of how many entries have already been persisted (for `history -a`).
     let mut history: Vec<String> = Vec::new();
+    let mut appended_count: usize = 0;
 
     loop {
         match editor.readline("$ ") {
@@ -613,6 +615,20 @@ fn main() {
                         Some("-w") => {
                             if let Some(path) = args.get(1) {
                                 let _ = fs::write(path, history_file_contents(&history));
+                                appended_count = history.len();
+                            }
+                        }
+                        Some("-a") => {
+                            if let Some(path) = args.get(1) {
+                                let pending = history_file_contents(&history[appended_count..]);
+                                if let Ok(mut file) = fs::OpenOptions::new()
+                                    .create(true)
+                                    .append(true)
+                                    .open(path)
+                                {
+                                    let _ = file.write_all(pending.as_bytes());
+                                }
+                                appended_count = history.len();
                             }
                         }
                         _ => {
