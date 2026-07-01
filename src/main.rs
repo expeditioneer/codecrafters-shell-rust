@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io::{self, Write};
 use std::process;
@@ -14,7 +15,20 @@ use rustyline::history::DefaultHistory;
 use rustyline::validate::Validator;
 use rustyline::{CompletionType, Config, Context, Editor, Helper};
 
-const BUILTIN_COMMANDS: [&str; 7] = ["cd", "echo", "exit", "history", "jobs", "pwd", "type"];
+const BUILTIN_COMMANDS: [&str; 8] = [
+    "cd", "declare", "echo", "exit", "history", "jobs", "pwd", "type",
+];
+
+/// Whether `name` is a valid shell variable identifier: a leading letter or
+/// underscore, then letters, digits, or underscores.
+fn is_valid_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c == '_' || c.is_alphabetic() => {}
+        _ => return false,
+    }
+    chars.all(|c| c == '_' || c.is_alphanumeric())
+}
 
 /// Builtins matching `prefix`, each with a trailing space so the next word can
 /// follow.
@@ -150,6 +164,7 @@ enum Command {
     Cd { path: String },
     Echo { args: Vec<String> },
     Exit { code: i32 },
+    Declare { args: Vec<String> },
     History { args: Vec<String> },
     Jobs,
     Pwd,
@@ -247,6 +262,7 @@ impl Command {
                 let code = args.first().and_then(|s| s.parse().ok()).unwrap_or(0);
                 Command::Exit { code }
             }
+            "declare" => Command::Declare { args },
             "history" => Command::History { args },
             "jobs" => Command::Jobs,
             "pwd" => Command::Pwd,
@@ -349,6 +365,9 @@ enum Action {
     /// List background jobs (the `jobs` builtin). Handled in `main`, which owns
     /// the job table.
     Jobs,
+    /// Run the `declare` builtin with these args. Handled in `main`, which owns
+    /// the shell variables.
+    Declare(Vec<String>),
     /// An external command launched in the background (trailing `&`). `main`
     /// owns the job table, so it assigns the job number and prints `[n] <pid>`.
     Background {
@@ -685,6 +704,8 @@ fn check_input(input: &str, path_var: &OsStr) -> Action {
 
         Command::Jobs => Action::Jobs,
 
+        Command::Declare { args } => Action::Declare(args),
+
         Command::Echo { args } => emit(args.join(" "), &redirect),
 
         Command::Pwd => match env::current_dir() {
@@ -764,6 +785,9 @@ fn main() {
     // keep running and can be reported by the `jobs` builtin.
     let mut jobs: Vec<Job> = Vec::new();
 
+    // Shell variables set via the `declare` builtin.
+    let mut variables: HashMap<String, String> = HashMap::new();
+
     loop {
         match editor.readline("$ ") {
             Ok(line) => {
@@ -800,6 +824,30 @@ fn main() {
                         // next `jobs` call no longer lists it (bash behavior).
                         jobs.retain_mut(|job| matches!(job.child.try_wait(), Ok(None)));
                     }
+                    Action::Declare(args) => match args.split_first() {
+                        // `declare -p VAR...` prints each variable, or reports
+                        // it missing.
+                        Some((flag, names)) if flag == "-p" => {
+                            for name in names {
+                                match variables.get(name) {
+                                    Some(value) => println!("declare -- {name}=\"{value}\""),
+                                    None => println!("declare: {name}: not found"),
+                                }
+                            }
+                        }
+                        // `declare NAME=VALUE` assigns, if the name is a valid
+                        // identifier.
+                        Some((assignment, _)) => {
+                            if let Some((name, value)) = assignment.split_once('=') {
+                                if is_valid_identifier(name) {
+                                    variables.insert(name.to_string(), value.to_string());
+                                } else {
+                                    println!("declare: `{assignment}': not a valid identifier");
+                                }
+                            }
+                        }
+                        None => {}
+                    },
                     Action::Continue => {}
                     Action::Exit(code) => {
                         if let Some(path) = &histfile {
@@ -1261,8 +1309,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn valid_identifiers_follow_shell_rules() {
+        assert!(is_valid_identifier("foo"));
+        assert!(is_valid_identifier("_foo"));
+        assert!(is_valid_identifier("f00_bar"));
+        assert!(!is_valid_identifier("3foo")); // leading digit
+        assert!(!is_valid_identifier("foo-bar")); // hyphen
+        assert!(!is_valid_identifier("")); // empty
+    }
+
     #[rstest]
     #[case::cd_cmd("cd")]
+    #[case::declare_cmd("declare")]
     #[case::echo_cmd("echo")]
     #[case::exit_cmd("exit")]
     #[case::jobs_cmd("jobs")]
