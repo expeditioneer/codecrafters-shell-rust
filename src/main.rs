@@ -50,17 +50,30 @@ fn executable_completions(prefix: &str, path: &OsStr) -> Vec<String> {
     names
 }
 
-/// Filenames in `dir` matching `prefix`, each with a trailing space, sorted and
-/// de-duplicated. Used to complete argument words against the filesystem.
-fn filename_completions(dir: &Path, prefix: &str) -> Vec<String> {
+/// Filesystem completions for an argument `word`, each with a trailing space,
+/// sorted and de-duplicated. The word may carry a directory prefix (e.g.
+/// `dir/sub/frag`): that prefix is split off, its directory is listed, and the
+/// trailing fragment is matched against the entries — the prefix is preserved
+/// in each replacement so nested paths complete in place.
+fn filename_completions(word: &str) -> Vec<String> {
+    let (dir_part, fragment) = match word.rfind('/') {
+        Some(i) => word.split_at(i + 1), // dir_part keeps the trailing '/'
+        None => ("", word),
+    };
+    let dir = if dir_part.is_empty() {
+        Path::new(".")
+    } else {
+        Path::new(dir_part)
+    };
+
     let mut names = Vec::new();
     let Ok(entries) = fs::read_dir(dir) else {
         return names;
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with(prefix) {
-            names.push(format!("{name} "));
+        if name.starts_with(fragment) {
+            names.push(format!("{dir_part}{name} "));
         }
     }
     names.sort();
@@ -106,7 +119,7 @@ impl Completer for ShellHelper {
         let replacements = if prefix[..word_start].trim().is_empty() {
             command_completions(word)
         } else {
-            filename_completions(Path::new("."), word)
+            filename_completions(word)
         };
 
         let candidates = replacements
@@ -934,17 +947,25 @@ mod tests {
     }
 
     #[test]
-    fn completes_filename_in_working_dir() {
-        // Run from a scratch dir so the listing is deterministic.
+    fn completes_filename_in_dir_and_nested_dir() {
+        // Absolute-path words let us assert deterministically without touching
+        // the process-global cwd.
         let dir = env::temp_dir().join("ccsh_test_filename_completion");
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(dir.join("sub")).unwrap();
         fs::write(dir.join("grape-51.txt"), b"x").unwrap();
         fs::write(dir.join("other.txt"), b"x").unwrap();
+        fs::write(dir.join("sub").join("berry-9.txt"), b"x").unwrap();
+        let base = dir.to_string_lossy();
 
-        let out = filename_completions(&dir, "grape-");
+        // Single match in a directory: only the match, with a trailing space.
+        let out = filename_completions(&format!("{base}/grape-"));
+        assert_eq!(out, vec![format!("{base}/grape-51.txt ")]);
 
-        assert_eq!(out, vec!["grape-51.txt "]); // trailing space, only the match
+        // Nested completion keeps the directory prefix in the replacement.
+        let out = filename_completions(&format!("{base}/sub/berry-"));
+        assert_eq!(out, vec![format!("{base}/sub/berry-9.txt ")]);
+
         let _ = fs::remove_dir_all(&dir);
     }
 
