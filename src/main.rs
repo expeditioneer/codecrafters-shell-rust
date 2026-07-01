@@ -315,6 +315,18 @@ fn history_file_contents(entries: &[String]) -> String {
     entries.iter().map(|entry| format!("{entry}\n")).collect()
 }
 
+/// Append the given entries to a history file, creating it if absent.
+fn append_history_file(path: &str, entries: &[String]) {
+    let pending = history_file_contents(entries);
+    if let Ok(mut file) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = file.write_all(pending.as_bytes());
+    }
+}
+
 /// Format the `history` builtin output: each entry numbered from 1, optionally
 /// limited to the last `n` entries when the first arg is a count.
 fn format_history(history: &[String], args: &[String]) -> Vec<String> {
@@ -588,7 +600,19 @@ fn main() {
     // Our own record of entered commands, for the `history` builtin, plus a
     // marker of how many entries have already been persisted (for `history -a`).
     let mut history: Vec<String> = Vec::new();
-    let mut appended_count: usize = 0;
+
+    // If HISTFILE is set, seed history from it on startup and append this
+    // session's new commands back to it on exit (bash-like persistence).
+    let histfile = env::var("HISTFILE").ok();
+    if let Some(path) = &histfile {
+        if let Ok(contents) = fs::read_to_string(path) {
+            for entry in read_history_lines(&contents) {
+                let _ = editor.add_history_entry(entry.as_str());
+                history.push(entry);
+            }
+        }
+    }
+    let mut appended_count: usize = history.len();
 
     loop {
         match editor.readline("$ ") {
@@ -600,7 +624,12 @@ fn main() {
                 match check_input(&line, &path_var) {
                     Action::Print(value) => println!("{value}"),
                     Action::Continue => {}
-                    Action::Exit(code) => process::exit(code),
+                    Action::Exit(code) => {
+                        if let Some(path) = &histfile {
+                            append_history_file(path, &history[appended_count..]);
+                        }
+                        process::exit(code);
+                    }
                     Action::History(args) => match args.first().map(String::as_str) {
                         Some("-r") => {
                             if let Some(path) = args.get(1) {
@@ -620,14 +649,7 @@ fn main() {
                         }
                         Some("-a") => {
                             if let Some(path) = args.get(1) {
-                                let pending = history_file_contents(&history[appended_count..]);
-                                if let Ok(mut file) = fs::OpenOptions::new()
-                                    .create(true)
-                                    .append(true)
-                                    .open(path)
-                                {
-                                    let _ = file.write_all(pending.as_bytes());
-                                }
+                                append_history_file(path, &history[appended_count..]);
                                 appended_count = history.len();
                             }
                         }
@@ -640,7 +662,13 @@ fn main() {
                 }
             }
             Err(ReadlineError::Interrupted) => {} // Ctrl-C: start a fresh line
-            Err(ReadlineError::Eof) => break,     // Ctrl-D
+            Err(ReadlineError::Eof) => {
+                // Ctrl-D: persist this session's new commands before leaving.
+                if let Some(path) = &histfile {
+                    append_history_file(path, &history[appended_count..]);
+                }
+                break;
+            }
             Err(e) => {
                 eprintln!("error: {e}");
                 break;
