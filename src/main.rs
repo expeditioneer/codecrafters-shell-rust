@@ -2,8 +2,10 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io::{self, Write};
+use std::iter::Peekable;
 use std::process;
 use std::rc::Rc;
+use std::str::Chars;
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -225,20 +227,73 @@ enum Command {
 /// inside a span. Outside quotes a backslash escapes the next character (so
 /// `\ ` is a literal space, `\\` a literal backslash). Segments that touch
 /// without whitespace join into one token.
-fn tokenize(input: &str) -> Vec<String> {
+/// Read a variable name following a `$`: either `{NAME}` or a bare run of
+/// identifier characters (leading letter/underscore). Returns `None` when `$`
+/// is not followed by a valid name, so the caller can keep it literal.
+fn read_var_name(chars: &mut Peekable<Chars>) -> Option<String> {
+    if chars.peek() == Some(&'{') {
+        chars.next(); // consume '{'
+        let mut name = String::new();
+        for c in chars.by_ref() {
+            if c == '}' {
+                break;
+            }
+            name.push(c);
+        }
+        Some(name)
+    } else {
+        match chars.peek() {
+            Some(&c) if c == '_' || c.is_alphabetic() => {
+                let mut name = String::new();
+                while let Some(&c) = chars.peek() {
+                    if c == '_' || c.is_alphanumeric() {
+                        name.push(c);
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                Some(name)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Split a command line into tokens, expanding `$VAR` / `${VAR}` against
+/// `variables` everywhere except inside single quotes. An expansion that yields
+/// nothing contributes no characters, so a bare unset variable drops the word.
+fn tokenize(input: &str, variables: &HashMap<String, String>) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut in_single = false;
     let mut in_double = false;
     let mut has_token = false; // a token started (so even `''` yields an empty arg)
 
-    let mut chars = input.chars();
+    let mut chars = input.chars().peekable();
     while let Some(c) = chars.next() {
         if in_single {
             if c == '\'' {
                 in_single = false;
             } else {
                 current.push(c);
+            }
+        } else if c == '$' {
+            // Expansion applies unquoted and inside double quotes. An unset or
+            // empty variable adds nothing; `$` before no valid name stays literal.
+            match read_var_name(&mut chars) {
+                Some(name) => {
+                    if let Some(value) = variables.get(&name) {
+                        if !value.is_empty() {
+                            current.push_str(value);
+                            has_token = true;
+                        }
+                    }
+                }
+                None => {
+                    current.push('$');
+                    has_token = true;
+                }
             }
         } else if in_double {
             if c == '"' {
@@ -713,8 +768,8 @@ fn run_pipeline(tokens: Vec<String>, path_var: &OsStr) {
     }
 }
 
-fn check_input(input: &str, path_var: &OsStr) -> Action {
-    let mut tokens = tokenize(input);
+fn check_input(input: &str, path_var: &OsStr, variables: &HashMap<String, String>) -> Action {
+    let mut tokens = tokenize(input, variables);
 
     // A trailing `&` detaches the command, running it in the background.
     let background = tokens.last().is_some_and(|tok| tok == "&");
@@ -852,7 +907,7 @@ fn main() {
                     let _ = editor.add_history_entry(line.as_str()); // up/down recall
                     history.push(line.clone());
                 }
-                match check_input(&line, &path_var) {
+                match check_input(&line, &path_var, &variables) {
                     Action::Print(value) => println!("{value}"),
                     Action::Background { child, command } => {
                         // Bash assigns the lowest unused number; with a simple
@@ -994,6 +1049,31 @@ mod tests {
     use super::*;
     use rstest::rstest;
     use std::ffi::OsStr;
+
+    // Shims shadowing the real functions so existing tests (which don't exercise
+    // variable expansion) can keep calling them without a variables argument.
+    fn tokenize(input: &str) -> Vec<String> {
+        super::tokenize(input, &HashMap::new())
+    }
+    fn check_input(input: &str, path_var: &OsStr) -> Action {
+        super::check_input(input, path_var, &HashMap::new())
+    }
+
+    #[test]
+    fn expands_variables_respecting_single_quotes() {
+        let mut vars = HashMap::new();
+        vars.insert("NAME".to_string(), "world".to_string());
+        // Bare, braced, embedded, single-quoted (literal), and unset cases.
+        assert_eq!(
+            super::tokenize("echo $NAME ${NAME} a_$NAME '$NAME' ${missing}", &vars),
+            vec!["echo", "world", "world", "a_world", "$NAME"]
+        );
+        // A bare unset variable drops the word entirely.
+        assert_eq!(
+            super::tokenize("echo ${missing} end", &vars),
+            vec!["echo", "end"]
+        );
+    }
 
     #[test]
     fn echo_command() {
