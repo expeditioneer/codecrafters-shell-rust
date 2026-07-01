@@ -346,6 +346,12 @@ enum Action {
     /// Show the command history (the `history` builtin); the args carry an
     /// optional entry count. Handled in `main`, which owns the history.
     History(Vec<String>),
+    /// An external command launched in the background (trailing `&`). `main`
+    /// owns the job table, so it assigns the job number and prints `[n] <pid>`.
+    Background {
+        child: process::Child,
+        command: String,
+    },
     /// Nothing to print (empty line or external program already ran).
     Continue,
 }
@@ -463,6 +469,29 @@ fn run_external(program: &str, args: &[String], redirect: &Option<Redirect>) {
     }
 }
 
+/// Spawn an external program in the background (trailing `&`), returning the
+/// running child without waiting for it. Stdio is inherited so the job's output
+/// still reaches the terminal, unless stdout/stderr is redirected to a file.
+fn spawn_background(
+    program: &str,
+    args: &[String],
+    redirect: &Option<Redirect>,
+) -> io::Result<process::Child> {
+    let mut command = process::Command::new(program);
+    command.args(args);
+
+    if let Some(r) = redirect {
+        let file = open_redirect(r)?;
+        if r.fd == 2 {
+            command.stderr(file);
+        } else {
+            command.stdout(file);
+        }
+    }
+
+    command.spawn()
+}
+
 /// Split a token list on `|` into one word list per pipeline stage.
 fn split_pipeline(tokens: Vec<String>) -> Vec<Vec<String>> {
     tokens.split(|tok| tok == "|").map(<[String]>::to_vec).collect()
@@ -575,7 +604,13 @@ fn run_pipeline(tokens: Vec<String>, path_var: &OsStr) {
 }
 
 fn check_input(input: &str, path_var: &OsStr) -> Action {
-    let tokens = tokenize(input);
+    let mut tokens = tokenize(input);
+
+    // A trailing `&` detaches the command, running it in the background.
+    let background = tokens.last().is_some_and(|tok| tok == "&");
+    if background {
+        tokens.pop();
+    }
 
     if tokens.iter().any(|tok| tok == "|") {
         run_pipeline(tokens, path_var);
@@ -583,6 +618,8 @@ fn check_input(input: &str, path_var: &OsStr) -> Action {
     }
 
     let (words, redirect) = split_redirect(tokens);
+    // The command text (without the `&`) is what the `jobs` builtin reports.
+    let command_text = words.join(" ");
 
     match Command::from_words(words) {
         Command::Empty => Action::Continue,
@@ -627,14 +664,31 @@ fn check_input(input: &str, path_var: &OsStr) -> Action {
         }
 
         Command::External { program, args } => {
-            if find_command_in_path(&program, path_var).is_some() {
+            if find_command_in_path(&program, path_var).is_none() {
+                return Action::Print(format!("{program}: command not found"));
+            }
+            if background {
+                match spawn_background(&program, &args, &redirect) {
+                    Ok(child) => Action::Background {
+                        child,
+                        command: command_text,
+                    },
+                    Err(e) => Action::Print(format!("{program}: failed to execute: {e}")),
+                }
+            } else {
                 run_external(&program, &args, &redirect);
                 Action::Continue
-            } else {
-                Action::Print(format!("{program}: command not found"))
             }
         }
     }
+}
+
+/// A background job: its shell-assigned number, the command that launched it
+/// (without the trailing `&`), and the running child process.
+struct Job {
+    number: usize,
+    command: String,
+    child: process::Child,
 }
 
 fn main() {
@@ -666,6 +720,10 @@ fn main() {
     }
     let mut appended_count: usize = history.len();
 
+    // Background jobs launched with a trailing `&`, kept alive here so they
+    // keep running and can be reported by the `jobs` builtin.
+    let mut jobs: Vec<Job> = Vec::new();
+
     loop {
         match editor.readline("$ ") {
             Ok(line) => {
@@ -675,6 +733,17 @@ fn main() {
                 }
                 match check_input(&line, &path_var) {
                     Action::Print(value) => println!("{value}"),
+                    Action::Background { child, command } => {
+                        // Bash assigns the lowest unused number; with a simple
+                        // append-only table that is one past the current max.
+                        let number = jobs.iter().map(|j| j.number).max().unwrap_or(0) + 1;
+                        println!("[{number}] {}", child.id());
+                        jobs.push(Job {
+                            number,
+                            command,
+                            child,
+                        });
+                    }
                     Action::Continue => {}
                     Action::Exit(code) => {
                         if let Some(path) = &histfile {
@@ -1103,6 +1172,23 @@ mod tests {
     fn jobs_with_no_background_jobs_prints_nothing() {
         let action = check_input("jobs\n", OsStr::new(""));
         assert!(matches!(action, Action::Continue));
+    }
+
+    #[test]
+    fn ampersand_launches_background_job() {
+        // Needs a real PATH so `sleep` resolves; skip if it is somehow absent.
+        let path = env::var_os("PATH").unwrap_or_default();
+        if find_command_in_path("sleep", &path).is_none() {
+            return;
+        }
+        match check_input("sleep 30 &\n", &path) {
+            Action::Background { mut child, command } => {
+                assert_eq!(command, "sleep 30");
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            _ => panic!("expected a background job action"),
+        }
     }
 
     #[rstest]
