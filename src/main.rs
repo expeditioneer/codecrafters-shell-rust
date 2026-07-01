@@ -346,6 +346,9 @@ enum Action {
     /// Show the command history (the `history` builtin); the args carry an
     /// optional entry count. Handled in `main`, which owns the history.
     History(Vec<String>),
+    /// List background jobs (the `jobs` builtin). Handled in `main`, which owns
+    /// the job table.
+    Jobs,
     /// An external command launched in the background (trailing `&`). `main`
     /// owns the job table, so it assigns the job number and prints `[n] <pid>`.
     Background {
@@ -380,6 +383,15 @@ fn append_history_file(path: &str, entries: &[String]) {
     {
         let _ = file.write_all(pending.as_bytes());
     }
+}
+
+/// Format one line of `jobs` output, matching bash:
+/// `[<n>]<marker>  <Status>                 <command>[ &]`. The marker is `+`
+/// for the current job, `-` for the previous one, or a space otherwise; a
+/// still-running job carries a trailing ` &`.
+fn format_job_line(number: usize, marker: char, status: &str, command: &str) -> String {
+    let trailing = if status == "Running" { " &" } else { "" };
+    format!("[{number}]{marker}  {status}{}{command}{trailing}", " ".repeat(17))
 }
 
 /// Format the `history` builtin output: each entry numbered from 1, optionally
@@ -642,8 +654,7 @@ fn check_input(input: &str, path_var: &OsStr) -> Action {
 
         Command::History { args } => Action::History(args),
 
-        // With no background jobs tracked yet, `jobs` prints nothing.
-        Command::Jobs => Action::Continue,
+        Command::Jobs => Action::Jobs,
 
         Command::Echo { args } => emit(args.join(" "), &redirect),
 
@@ -743,6 +754,27 @@ fn main() {
                             command,
                             child,
                         });
+                    }
+                    Action::Jobs => {
+                        // The two most recent jobs are marked `+` (current) and
+                        // `-` (previous); a live child (try_wait -> None) is
+                        // "Running", an exited one is "Done".
+                        let last = jobs.len();
+                        for (i, job) in jobs.iter_mut().enumerate() {
+                            let running = matches!(job.child.try_wait(), Ok(None));
+                            let status = if running { "Running" } else { "Done" };
+                            let marker = if i + 1 == last {
+                                '+'
+                            } else if i + 2 == last {
+                                '-'
+                            } else {
+                                ' '
+                            };
+                            println!(
+                                "{}",
+                                format_job_line(job.number, marker, status, &job.command)
+                            );
+                        }
                     }
                     Action::Continue => {}
                     Action::Exit(code) => {
@@ -1169,9 +1201,20 @@ mod tests {
     }
 
     #[test]
-    fn jobs_with_no_background_jobs_prints_nothing() {
+    fn jobs_builtin_parses_to_jobs_action() {
+        // `main` owns the job table; with none tracked it prints nothing.
         let action = check_input("jobs\n", OsStr::new(""));
-        assert!(matches!(action, Action::Continue));
+        assert!(matches!(action, Action::Jobs));
+    }
+
+    #[test]
+    fn format_job_line_matches_bash_running_format() {
+        // Running current job carries the `+` marker and a trailing ` &`.
+        let line = format_job_line(1, '+', "Running", "sleep 100");
+        assert_eq!(line, "[1]+  Running                 sleep 100 &");
+        // A finished job has no trailing ampersand.
+        let done = format_job_line(2, '-', "Done", "echo hi");
+        assert_eq!(done, "[2]-  Done                 echo hi");
     }
 
     #[test]
