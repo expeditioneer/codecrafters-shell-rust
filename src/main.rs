@@ -1,7 +1,10 @@
 use std::ffi::OsStr;
 use std::io::{self, Write};
 use std::process;
-use std::{env, fs, path::PathBuf};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+};
 
 use rustyline::completion::{Completer, Pair};
 use rustyline::error::ReadlineError;
@@ -47,6 +50,24 @@ fn executable_completions(prefix: &str, path: &OsStr) -> Vec<String> {
     names
 }
 
+/// Filenames in `dir` matching `prefix`, each with a trailing space, sorted and
+/// de-duplicated. Used to complete argument words against the filesystem.
+fn filename_completions(dir: &Path, prefix: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return names;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(prefix) {
+            names.push(format!("{name} "));
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
 /// All command-name completions for `prefix` (builtins and `$PATH`
 /// executables), sorted and de-duplicated so identical names appear once.
 fn command_completions(prefix: &str) -> Vec<String> {
@@ -73,12 +94,22 @@ impl Completer for ShellHelper {
     ) -> rustyline::Result<(usize, Vec<Pair>)> {
         let prefix = &line[..pos];
 
-        // Only complete the command name (the first word).
-        if prefix.contains(char::is_whitespace) {
-            return Ok((pos, Vec::new()));
-        }
+        // The word under the cursor starts just after the last whitespace.
+        let word_start = prefix
+            .rfind(char::is_whitespace)
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let word = &prefix[word_start..];
 
-        let candidates = command_completions(prefix)
+        // The first word is the command name; anything after it is an argument,
+        // completed against filenames in the working directory.
+        let replacements = if prefix[..word_start].trim().is_empty() {
+            command_completions(word)
+        } else {
+            filename_completions(Path::new("."), word)
+        };
+
+        let candidates = replacements
             .into_iter()
             .map(|replacement| Pair {
                 display: replacement.trim_end().to_string(),
@@ -86,7 +117,7 @@ impl Completer for ShellHelper {
             })
             .collect();
 
-        Ok((0, candidates))
+        Ok((word_start, candidates))
     }
 }
 
@@ -899,6 +930,21 @@ mod tests {
         let out = executable_completions("custom", dir.as_os_str());
         assert_eq!(out, vec!["custom_exe_42 "]); // only the executable
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn completes_filename_in_working_dir() {
+        // Run from a scratch dir so the listing is deterministic.
+        let dir = env::temp_dir().join("ccsh_test_filename_completion");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("grape-51.txt"), b"x").unwrap();
+        fs::write(dir.join("other.txt"), b"x").unwrap();
+
+        let out = filename_completions(&dir, "grape-");
+
+        assert_eq!(out, vec!["grape-51.txt "]); // trailing space, only the match
         let _ = fs::remove_dir_all(&dir);
     }
 
