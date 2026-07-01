@@ -50,11 +50,12 @@ fn executable_completions(prefix: &str, path: &OsStr) -> Vec<String> {
     names
 }
 
-/// Filesystem completions for an argument `word`, each with a trailing space,
-/// sorted and de-duplicated. The word may carry a directory prefix (e.g.
-/// `dir/sub/frag`): that prefix is split off, its directory is listed, and the
-/// trailing fragment is matched against the entries — the prefix is preserved
-/// in each replacement so nested paths complete in place.
+/// Filesystem completions for an argument `word`, sorted and de-duplicated. The
+/// word may carry a directory prefix (e.g. `dir/sub/frag`): that prefix is split
+/// off, its directory is listed, and the trailing fragment is matched against
+/// the entries — the prefix is preserved in each replacement so nested paths
+/// complete in place. A matched directory ends in `/` (so completion continues
+/// into it); a matched file ends in a space (so the next word can follow).
 fn filename_completions(word: &str) -> Vec<String> {
     let (dir_part, fragment) = match word.rfind('/') {
         Some(i) => word.split_at(i + 1), // dir_part keeps the trailing '/'
@@ -72,9 +73,11 @@ fn filename_completions(word: &str) -> Vec<String> {
     };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with(fragment) {
-            names.push(format!("{dir_part}{name} "));
+        if !name.starts_with(fragment) {
+            continue;
         }
+        let suffix = if entry.path().is_dir() { "/" } else { " " };
+        names.push(format!("{dir_part}{name}{suffix}"));
     }
     names.sort();
     names.dedup();
@@ -964,6 +967,15 @@ mod tests {
 
         // Nested completion keeps the directory prefix in the replacement.
         let out = filename_completions(&format!("{base}/sub/berry-"));
+        assert_eq!(out, vec![format!("{base}/sub/berry-9.txt ")]);
+
+        // A directory completes with a trailing slash, not a space, so
+        // completion can continue into it.
+        let out = filename_completions(&format!("{base}/su"));
+        assert_eq!(out, vec![format!("{base}/sub/")]);
+
+        // Empty fragment inside a directory lists its entries (step-in case).
+        let out = filename_completions(&format!("{base}/sub/"));
         assert_eq!(out, vec![format!("{base}/sub/berry-9.txt ")]);
 
         let _ = fs::remove_dir_all(&dir);
