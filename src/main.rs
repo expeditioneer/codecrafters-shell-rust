@@ -14,7 +14,7 @@ use rustyline::history::DefaultHistory;
 use rustyline::validate::Validator;
 use rustyline::{CompletionType, Config, Context, Editor, Helper};
 
-const BUILTIN_COMMANDS: [&str; 6] = ["cd", "echo", "exit", "history", "pwd", "type"];
+const BUILTIN_COMMANDS: [&str; 7] = ["cd", "echo", "exit", "history", "jobs", "pwd", "type"];
 
 /// Builtins matching `prefix`, each with a trailing space so the next word can
 /// follow.
@@ -151,6 +151,7 @@ enum Command {
     Echo { args: Vec<String> },
     Exit { code: i32 },
     History { args: Vec<String> },
+    Jobs,
     Pwd,
     Type { target: String },
     External { program: String, args: Vec<String> },
@@ -247,6 +248,7 @@ impl Command {
                 Command::Exit { code }
             }
             "history" => Command::History { args },
+            "jobs" => Command::Jobs,
             "pwd" => Command::Pwd,
             "type" => Command::Type {
                 target: args.into_iter().next().unwrap_or_default(),
@@ -602,6 +604,9 @@ fn check_input(input: &str, path_var: &OsStr) -> Action {
         Command::Exit { code } => Action::Exit(code),
 
         Command::History { args } => Action::History(args),
+
+        // With no background jobs tracked yet, `jobs` prints nothing.
+        Command::Jobs => Action::Continue,
 
         Command::Echo { args } => emit(args.join(" "), &redirect),
 
@@ -1094,10 +1099,17 @@ mod tests {
         assert_eq!(out, "cd: /no/such/dir/xyz123: No such file or directory");
     }
 
+    #[test]
+    fn jobs_with_no_background_jobs_prints_nothing() {
+        let action = check_input("jobs\n", OsStr::new(""));
+        assert!(matches!(action, Action::Continue));
+    }
+
     #[rstest]
     #[case::cd_cmd("cd")]
     #[case::echo_cmd("echo")]
     #[case::exit_cmd("exit")]
+    #[case::jobs_cmd("jobs")]
     #[case::pwd_cmd("pwd")]
     #[case::type_cmd("type")]
     fn builtin_command(#[case] cmd: &str) {
