@@ -1,7 +1,9 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io::{self, Write};
 use std::process;
+use std::rc::Rc;
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -15,8 +17,8 @@ use rustyline::history::DefaultHistory;
 use rustyline::validate::Validator;
 use rustyline::{CompletionType, Config, Context, Editor, Helper};
 
-const BUILTIN_COMMANDS: [&str; 8] = [
-    "cd", "declare", "echo", "exit", "history", "jobs", "pwd", "type",
+const BUILTIN_COMMANDS: [&str; 9] = [
+    "cd", "complete", "declare", "echo", "exit", "history", "jobs", "pwd", "type",
 ];
 
 /// Whether `name` is a valid shell variable identifier: a leading letter or
@@ -110,8 +112,42 @@ fn command_completions(prefix: &str) -> Vec<String> {
     names
 }
 
+/// Registered `complete -C` specifications: command name -> completer program
+/// path. Shared between `main` (which writes via the `complete` builtin) and the
+/// line editor's helper (which reads to run the completer on TAB).
+type CompletionSpecs = Rc<RefCell<HashMap<String, String>>>;
+
+/// Run a registered `-C` completer program for an argument being completed,
+/// following bash's contract: argv is `<command> <current-word> <prev-word>`
+/// and `COMP_LINE`/`COMP_POINT` describe the whole line. Each stdout line
+/// becomes a candidate (with a trailing space, like other completions).
+fn programmable_completions(
+    completer: &str,
+    line: &str,
+    pos: usize,
+    command: &str,
+    word: &str,
+    prev: &str,
+) -> Vec<String> {
+    let output = process::Command::new(completer)
+        .args([command, word, prev])
+        .env("COMP_LINE", line)
+        .env("COMP_POINT", pos.to_string())
+        .output();
+
+    match output {
+        Ok(out) => String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(|line| format!("{line} "))
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
 /// Tab-completion provider for the line editor.
-struct ShellHelper;
+struct ShellHelper {
+    completions: CompletionSpecs,
+}
 
 impl Completer for ShellHelper {
     type Candidate = Pair;
@@ -131,12 +167,21 @@ impl Completer for ShellHelper {
             .unwrap_or(0);
         let word = &prefix[word_start..];
 
-        // The first word is the command name; anything after it is an argument,
-        // completed against filenames in the working directory.
+        // The first word is the command name; anything after it is an argument.
         let replacements = if prefix[..word_start].trim().is_empty() {
             command_completions(word)
         } else {
-            filename_completions(word)
+            // A registered `complete -C` program takes precedence for that
+            // command's arguments; otherwise fall back to filename completion.
+            let command = line.split_whitespace().next().unwrap_or("");
+            let completer = self.completions.borrow().get(command).cloned();
+            match completer {
+                Some(path) => {
+                    let prev = prefix[..word_start].split_whitespace().last().unwrap_or("");
+                    programmable_completions(&path, line, pos, command, word, prev)
+                }
+                None => filename_completions(word),
+            }
         };
 
         let candidates = replacements
@@ -164,6 +209,7 @@ enum Command {
     Cd { path: String },
     Echo { args: Vec<String> },
     Exit { code: i32 },
+    Complete { args: Vec<String> },
     Declare { args: Vec<String> },
     History { args: Vec<String> },
     Jobs,
@@ -262,6 +308,7 @@ impl Command {
                 let code = args.first().and_then(|s| s.parse().ok()).unwrap_or(0);
                 Command::Exit { code }
             }
+            "complete" => Command::Complete { args },
             "declare" => Command::Declare { args },
             "history" => Command::History { args },
             "jobs" => Command::Jobs,
@@ -368,6 +415,9 @@ enum Action {
     /// Run the `declare` builtin with these args. Handled in `main`, which owns
     /// the shell variables.
     Declare(Vec<String>),
+    /// Run the `complete` builtin with these args. Handled in `main`, which owns
+    /// the completion-spec registry.
+    Complete(Vec<String>),
     /// An external command launched in the background (trailing `&`). `main`
     /// owns the job table, so it assigns the job number and prints `[n] <pid>`.
     Background {
@@ -706,6 +756,8 @@ fn check_input(input: &str, path_var: &OsStr) -> Action {
 
         Command::Declare { args } => Action::Declare(args),
 
+        Command::Complete { args } => Action::Complete(args),
+
         Command::Echo { args } => emit(args.join(" "), &redirect),
 
         Command::Pwd => match env::current_dir() {
@@ -762,7 +814,12 @@ fn main() {
         .build();
     let mut editor: Editor<ShellHelper, DefaultHistory> =
         Editor::with_config(config).expect("failed to initialize line editor");
-    editor.set_helper(Some(ShellHelper));
+    // The completion-spec registry is shared: the `complete` builtin writes it,
+    // the helper reads it to run registered completer programs on TAB.
+    let completions: CompletionSpecs = Rc::new(RefCell::new(HashMap::new()));
+    editor.set_helper(Some(ShellHelper {
+        completions: Rc::clone(&completions),
+    }));
 
     // Our own record of entered commands, for the `history` builtin, plus a
     // marker of how many entries have already been persisted (for `history -a`).
@@ -847,6 +904,27 @@ fn main() {
                             }
                         }
                         None => {}
+                    },
+                    Action::Complete(args) => match args.split_first() {
+                        // `complete -p CMD` prints the registered spec, or an
+                        // error if the command has none.
+                        Some((flag, rest)) if flag == "-p" => {
+                            if let Some(cmd) = rest.first() {
+                                match completions.borrow().get(cmd) {
+                                    Some(path) => println!("complete -C '{path}' {cmd}"),
+                                    None => {
+                                        println!("complete: {cmd}: no completion specification")
+                                    }
+                                }
+                            }
+                        }
+                        // `complete -C PATH CMD` registers a command-based spec.
+                        Some((flag, rest)) if flag == "-C" => {
+                            if let [path, cmd] = rest {
+                                completions.borrow_mut().insert(cmd.clone(), path.clone());
+                            }
+                        }
+                        _ => {}
                     },
                     Action::Continue => {}
                     Action::Exit(code) => {
@@ -1310,6 +1388,27 @@ mod tests {
     }
 
     #[test]
+    fn programmable_completions_runs_registered_completer() {
+        // A completer that prints one candidate; we should get it back with a
+        // trailing space, matching bash's `-C` completion behavior.
+        let dir = env::temp_dir().join("ccsh_test_completer");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let completer = dir.join("comp.sh");
+        fs::write(&completer, b"#!/bin/sh\necho clone\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&completer, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let out =
+            programmable_completions(completer.to_str().unwrap(), "git ", 4, "git", "", "git");
+        assert_eq!(out, vec!["clone "]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn valid_identifiers_follow_shell_rules() {
         assert!(is_valid_identifier("foo"));
         assert!(is_valid_identifier("_foo"));
@@ -1321,6 +1420,7 @@ mod tests {
 
     #[rstest]
     #[case::cd_cmd("cd")]
+    #[case::complete_cmd("complete")]
     #[case::declare_cmd("declare")]
     #[case::echo_cmd("echo")]
     #[case::exit_cmd("exit")]
