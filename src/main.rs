@@ -394,6 +394,18 @@ fn format_job_line(number: usize, marker: char, status: &str, command: &str) -> 
     format!("[{number}]{marker}  {status}{}{command}{trailing}", " ".repeat(17))
 }
 
+/// The job marker for the entry at `index` in a table of `count` jobs: `+` for
+/// the most recent (current) job, `-` for the one before it, else a space.
+fn job_marker(index: usize, count: usize) -> char {
+    if index + 1 == count {
+        '+'
+    } else if index + 2 == count {
+        '-'
+    } else {
+        ' '
+    }
+}
+
 /// Format the `history` builtin output: each entry numbered from 1, optionally
 /// limited to the last `n` entries when the first arg is a count.
 fn format_history(history: &[String], args: &[String]) -> Vec<String> {
@@ -502,6 +514,23 @@ fn spawn_background(
     }
 
     command.spawn()
+}
+
+/// Print a `Done` notification for each background job that has finished, then
+/// drop it from the table. Bash shows these just before the next prompt, after
+/// the previous command's own output.
+fn report_finished_jobs(jobs: &mut Vec<Job>) {
+    let count = jobs.len();
+    let mut lines = Vec::new();
+    for (i, job) in jobs.iter_mut().enumerate() {
+        if matches!(job.child.try_wait(), Ok(Some(_))) {
+            lines.push(format_job_line(job.number, job_marker(i, count), "Done", &job.command));
+        }
+    }
+    for line in lines {
+        println!("{line}");
+    }
+    jobs.retain_mut(|job| matches!(job.child.try_wait(), Ok(None)));
 }
 
 /// Split a token list on `|` into one word list per pipeline stage.
@@ -756,23 +785,15 @@ fn main() {
                         });
                     }
                     Action::Jobs => {
-                        // The two most recent jobs are marked `+` (current) and
-                        // `-` (previous); a live child (try_wait -> None) is
+                        // List every job: a live child (try_wait -> None) is
                         // "Running", an exited one is "Done".
-                        let last = jobs.len();
+                        let count = jobs.len();
                         for (i, job) in jobs.iter_mut().enumerate() {
                             let running = matches!(job.child.try_wait(), Ok(None));
                             let status = if running { "Running" } else { "Done" };
-                            let marker = if i + 1 == last {
-                                '+'
-                            } else if i + 2 == last {
-                                '-'
-                            } else {
-                                ' '
-                            };
                             println!(
                                 "{}",
-                                format_job_line(job.number, marker, status, &job.command)
+                                format_job_line(job.number, job_marker(i, count), status, &job.command)
                             );
                         }
                         // A finished job is reported once, then dropped so the
@@ -816,6 +837,9 @@ fn main() {
                         }
                     },
                 }
+                // Before showing the next prompt, announce any background jobs
+                // that finished while the last command ran.
+                report_finished_jobs(&mut jobs);
             }
             Err(ReadlineError::Interrupted) => {} // Ctrl-C: start a fresh line
             Err(ReadlineError::Eof) => {
