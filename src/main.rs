@@ -775,6 +775,9 @@ fn main() {
                                 format_job_line(job.number, marker, status, &job.command)
                             );
                         }
+                        // A finished job is reported once, then dropped so the
+                        // next `jobs` call no longer lists it (bash behavior).
+                        jobs.retain_mut(|job| matches!(job.child.try_wait(), Ok(None)));
                     }
                     Action::Continue => {}
                     Action::Exit(code) => {
