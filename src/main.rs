@@ -924,6 +924,12 @@ fn main() {
                                 completions.borrow_mut().insert(cmd.clone(), path.clone());
                             }
                         }
+                        // `complete -r CMD` removes a command's spec.
+                        Some((flag, rest)) if flag == "-r" => {
+                            if let Some(cmd) = rest.first() {
+                                completions.borrow_mut().remove(cmd);
+                            }
+                        }
                         _ => {}
                     },
                     Action::Continue => {}
